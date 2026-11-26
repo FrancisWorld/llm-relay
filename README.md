@@ -66,12 +66,13 @@ Requires a recent stable Rust toolchain (tested with 1.98).
 
 ```bash
 cargo build --release
+export RELAY_KEY_PEPPER=relay-demo-pepper-not-secret   # demo value; see below
 cd config
 ../target/release/llm-relay check-config --config relay.example.toml
 ../target/release/llm-relay serve --config relay.example.toml
 ```
 
-Demo credentials from the example config: tenant key `relay-demo-key`, admin key `relay-demo-admin`. They are public; generate real ones with `llm-relay new-key` and keep only the SHA-256 in the config.
+Demo credentials from the example config: tenant key `relay-demo-key`, admin key `relay-demo-admin`, key pepper `relay-demo-pepper-not-secret`. They are public. For real use, choose your own secret `RELAY_KEY_PEPPER` (16+ bytes), generate keys with `llm-relay new-key`, and keep only the printed HMAC in the config.
 
 Or with Docker (the image bundles the example config):
 
@@ -126,25 +127,29 @@ The route's upstream model name picks the behaviour: `mock-echo` (default, echoe
 
 ## Design decisions and trade-offs
 
-- **Keys are hashed, not stored.** The config holds SHA-256 digests; lookup hashes the presented key. No timing leak from comparing secrets, and a leaked config is not a credential. Trade-off: no per-key rotation metadata or expiry.
+- **Keys are keyed-hashed, not stored.** The config holds `HMAC-SHA256(pepper, key)`; the pepper is a server-side secret read from `RELAY_KEY_PEPPER` and never written to the config, so a leaked config cannot be brute-forced offline and a plain SHA-256 of a key is not accepted. Verification recomputes the HMAC and compares it with every tenant's digest using a constant-time comparison (no early exit, no hash-map lookup keyed by the secret). Trade-offs: rotating the pepper invalidates every digest at once, and there is no per-key expiry or rotation metadata. The check is a fast MAC, not a password KDF: it assumes API keys are long random strings (as `new-key` generates), not human-chosen passwords.
 - **Reserve, then settle.** Worst case (`prompt estimate + max_tokens`) is reserved up front, then corrected to real usage. The gateway always sets an effective `max_tokens` (default 1024) so a compliant provider cannot overshoot. Cost: a request near the end of a budget can be rejected even though its real usage would have fit.
 - **Hedge losers are not billed.** Only the winner's usage is recorded. A cancelled hedge may still have cost real money upstream; the gateway cannot know.
 - **Streaming commits at the first event.** Failover is possible until the first upstream event arrives; after that, tokens have reached the client and a failure is surfaced as an in-stream error event, not a silent splice to another provider.
+- **Atomic reload.** A reload builds the complete next snapshot first (providers, limits, cache, breakers, budgets seeded from the audit log) and publishes it with one pointer swap, so a request sees either the old configuration or the new one, never a mix. Live state (token usage, bucket levels, breaker state, cached entries) is shared between snapshots while each snapshot carries its own immutable settings. Reloads are serialised.
 - **Polling reload.** Content digests are polled instead of using inotify, which behaves the same on bind mounts and symlink-swapped ConfigMaps. `listen`, `max_body_bytes` and `audit.path` need a restart.
-- **Audit never blocks traffic.** A bounded queue feeds a writer thread; if it fills, the record is dropped and counted (`audit_records_dropped_total`). Prompt and completion text are never stored, only a hash of the redacted request.
+- **Audit never blocks traffic.** A bounded queue feeds a writer thread; if it fills, the record is dropped and counted (`audit_records_dropped_total`). Prompt and completion text are never stored, only a hash of the redacted request. Upstream error *bodies* are never captured at all (they can echo prompts): errors carry only a status code or a fixed label, in the audit log, metrics, logs and client responses.
+- **Upstream SSRF boundary.** Provider base URLs must not point at loopback, private, link-local (including `169.254.169.254`), CGNAT or internal names, checked at config load and again on every DNS resolution (so a public name pointing inward is refused). Redirects are never followed. A provider can opt out with `allow_private_upstreams = true` (needed for local servers, wiremock tests).
+- **Token sums cannot overflow SQLite.** Usage is summed as `u128` on the Rust side and saturates at `u64::MAX`; values above `i64::MAX` are clamped on insert.
 - **Cache is conservative.** By default only `temperature: 0` requests are cached, per tenant, keyed on the *redacted* request. The semantic layer is word-shingle Jaccard similarity, not embeddings, and requires identical numbers in both messages.
 - **Redaction is context-free by design.** Each PII shape depends only on its own characters, which is what makes chunk-safe streaming provable. The price is one word of output lag while a possible match is held back, and fail-closed false positives (e.g. a 16-digit order number can look like a phone number).
 - **Token counts are estimates when upstream reports none:** about 4 characters per token. There is no model-specific tokenizer.
 
 ## Testing strategy
 
-`cargo test` runs 141 tests (unit, property, integration over a real socket, and a spawned binary):
+`cargo test` runs 159 tests (unit, property, integration over a real socket, and a spawned binary):
 
 - **Streaming:** slow-consumer backpressure (upstream production stays bounded while the client stalls), client-disconnect cancellation (upstream stream dropped, budget settled, `client_cancelled` audited), idle-timeout cut-off, graceful shutdown (in-flight stream completes, listener refuses new connections), shutdown grace expiry. `tests/streaming.rs`
 - **Failover with wiremock:** retries then failover, `Retry-After` floor, no retry on 400, breaker open / half-open / recovery, all-routes-open 503, hedge wins / hedge not sent / failing hedge, streaming failover before first event, mid-stream death, `traceparent` propagation, upstream timeout. `tests/failover.rs`
 - **Budget races:** 5,000 concurrent reservations admit exactly the number that fit; settle/refund storm balances; 50 concurrent HTTP requests against a budget sized for 10 admit exactly 10; usage survives restart. `tests/budget_races.rs`
 - **Property tests:** streaming redaction equals batch redaction for arbitrary chunkings, including byte-at-a-time. `tests/redaction_props.rs`
-- **Reload:** new tenants and models, invalid file rejected, usage retained, price changes, poller. `tests/reload.rs`
+- **Reload:** new tenants and models, invalid file rejected, usage retained, price changes, poller, and a hammer test that sends requests while 40 reloads swap the config and checks every snapshot is self-consistent and no usage is lost. `tests/reload.rs`
+- **Security:** upstream error bodies and malformed-chunk text never reach the audit log, metrics or clients (`tests/failover.rs`); private upstreams are refused and redirects not followed (`tests/ssrf.rs`); a foreign pepper or plain SHA-256 digest does not authenticate (`tests/chat_api.rs`); token sums near integer bounds (`src/audit.rs`).
 - **CLI/process:** key helpers, config validation, real `serve` + `SIGTERM` clean exit. `tests/cli.rs`
 
 Line coverage measured once with LLVM source-based coverage on an Apple Silicon laptop (8 GB): 96.6% lines, 95.3% regions across `src/`; every module is above 85% by region.

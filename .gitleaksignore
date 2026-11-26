@@ -6,3 +6,5 @@ README.md:curl-auth-header:85
 README.md:curl-auth-header:99
 README.pt-BR.md:curl-auth-header:85
 README.pt-BR.md:curl-auth-header:99
+config/relay.example.toml:generic-api-key:17
+config/relay.example.toml:generic-api-key:88

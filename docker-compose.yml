@@ -14,6 +14,9 @@ services:
       - relay-data:/data
     environment:
       RELAY_LISTEN: 0.0.0.0:8080
+      # Server-side secret mixed into API key digests. This is the public demo value that
+      # matches config/relay.example.toml; use your own secret with your own digests.
+      RELAY_KEY_PEPPER: ${RELAY_KEY_PEPPER:-relay-demo-pepper-not-secret}
       # Only needed for an openai_compatible provider; see .env.example
       # UPSTREAM_API_KEY: ${UPSTREAM_API_KEY}
     read_only: true

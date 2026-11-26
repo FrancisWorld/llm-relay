@@ -3,14 +3,18 @@
 #
 # Demo credentials (public, for local use only):
 #   tenant API key: relay-demo-key       admin key: relay-demo-admin
-# Generate real ones with `llm-relay new-key` and paste only the sha256.
+#   key pepper:     export RELAY_KEY_PEPPER=relay-demo-pepper-not-secret
+# Keys are stored as HMAC-SHA256(pepper, key). The pepper is a server-side secret that
+# lives in the environment, never in this file.
+# Generate real ones with `llm-relay new-key` (with your own RELAY_KEY_PEPPER set)
+# and paste only the hmac.
 
 [server]
 listen = "127.0.0.1:8080"
 request_timeout_secs = 60
 stream_buffer = 16            # SSE events buffered per stream before backpressure kicks in
 shutdown_grace_secs = 10
-admin_key_sha256 = "9a60177a072b3c541733d954448563d39a52c36fded5538beac2834ab260bde3"
+admin_key_hmac = "3237bebe2404778ccb8cf507a93985fff80437cee597700ffcaf2bfe81a1c9dd"
 
 [audit]
 path = "relay-audit.db"
@@ -81,6 +85,6 @@ routes = [
 
 [[tenants]]
 id = "demo"
-api_key_sha256 = "bbff4a4dc5895cc368930102d33b92ad644f6aaa796e912bbdca2e60a2cefe0b"
+api_key_hmac = "369f61a121323ef09c8cd378f3298627bea7530a06846c146ba73a65a590c1eb"
 budget = { tokens = 50000, window_secs = 86400 }
 rate_limit = { requests_per_minute = 120, burst = 20 }

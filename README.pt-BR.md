@@ -66,12 +66,13 @@ Requer uma toolchain Rust estável recente (testado com 1.98).
 
 ```bash
 cargo build --release
+export RELAY_KEY_PEPPER=relay-demo-pepper-not-secret   # valor de demonstração; veja abaixo
 cd config
 ../target/release/llm-relay check-config --config relay.example.toml
 ../target/release/llm-relay serve --config relay.example.toml
 ```
 
-Credenciais de demonstração do exemplo: chave de tenant `relay-demo-key`, chave de admin `relay-demo-admin`. São públicas; gere chaves reais com `llm-relay new-key` e guarde só o SHA-256 na configuração.
+Credenciais de demonstração do exemplo: chave de tenant `relay-demo-key`, chave de admin `relay-demo-admin`, pepper `relay-demo-pepper-not-secret`. São públicas. Para uso real, escolha seu próprio segredo `RELAY_KEY_PEPPER` (16+ bytes), gere chaves com `llm-relay new-key` e guarde na configuração apenas o HMAC impresso.
 
 Ou com Docker (a imagem já inclui a configuração de exemplo):
 
@@ -126,25 +127,29 @@ O nome do modelo upstream da rota escolhe o comportamento: `mock-echo` (padrão,
 
 ## Decisões de projeto e trade-offs
 
-- **Chaves são guardadas como hash.** A configuração tem digests SHA-256; a busca faz o hash da chave recebida. Sem vazamento de timing na comparação de segredos, e uma configuração vazada não é uma credencial. Trade-off: sem metadados de rotação ou expiração por chave.
+- **Chaves são guardadas com hash chaveado.** A configuração tem `HMAC-SHA256(pepper, chave)`; o pepper é um segredo do servidor lido de `RELAY_KEY_PEPPER` e nunca escrito na configuração, então uma configuração vazada não pode sofrer força bruta offline e um SHA-256 simples da chave não é aceito. A verificação recalcula o HMAC e compara com o digest de todos os tenants em tempo constante (sem saída antecipada, sem busca em hash map pela chave). Trade-offs: trocar o pepper invalida todos os digests de uma vez, e não há expiração ou metadados de rotação por chave. A verificação é um MAC rápido, não um KDF de senhas: assume chaves longas e aleatórias (como as geradas por `new-key`), não senhas escolhidas por pessoas.
 - **Reservar, depois liquidar.** O pior caso (`estimativa do prompt + max_tokens`) é reservado antes e depois corrigido para o uso real. O gateway sempre define um `max_tokens` efetivo (padrão 1024), então um provedor que o respeita não ultrapassa a reserva. Custo: uma requisição perto do fim do orçamento pode ser rejeitada mesmo que o uso real coubesse.
 - **Perdedores do hedge não são cobrados.** Só o uso do vencedor é registrado. Um hedge cancelado pode ter custado dinheiro de verdade no upstream; o gateway não tem como saber.
 - **O streaming se compromete no primeiro evento.** Há failover até o primeiro evento upstream chegar; depois disso os tokens já chegaram ao cliente e uma falha vira um evento de erro no stream, não uma troca silenciosa de provedor.
+- **Reload atômico.** Um reload monta primeiro o próximo snapshot completo (provedores, limites, cache, breakers, orçamentos reconstruídos da auditoria) e o publica com uma única troca de ponteiro: uma requisição vê a configuração antiga ou a nova, nunca uma mistura. O estado vivo (uso de tokens, buckets, breakers, entradas de cache) é compartilhado entre snapshots, e cada snapshot carrega suas próprias configurações imutáveis. Reloads são serializados.
 - **Reload por polling.** Digests de conteúdo são consultados em vez de usar inotify, que se comporta igual em bind mounts e ConfigMaps com troca de symlink. `listen`, `max_body_bytes` e `audit.path` exigem reinício.
-- **A auditoria nunca bloqueia o tráfego.** Uma fila limitada alimenta uma thread de escrita; se encher, o registro é descartado e contado (`audit_records_dropped_total`). O texto de prompts e respostas nunca é guardado, só o hash da requisição já redigida.
+- **A auditoria nunca bloqueia o tráfego.** Uma fila limitada alimenta uma thread de escrita; se encher, o registro é descartado e contado (`audit_records_dropped_total`). O texto de prompts e respostas nunca é guardado, só o hash da requisição já redigida. Corpos de erro do upstream nunca são capturados (podem ecoar prompts): erros carregam só um código de status ou um rótulo fixo, no log de auditoria, nas métricas, nos logs e nas respostas ao cliente.
+- **Fronteira SSRF para upstreams.** URLs base de provedores não podem apontar para loopback, redes privadas, link-local (inclusive `169.254.169.254`), CGNAT ou nomes internos; a checagem ocorre ao carregar a config e a cada resolução de DNS (um nome público que aponta para dentro é recusado). Redirecionamentos nunca são seguidos. Um provedor pode optar por sair com `allow_private_upstreams = true` (necessário para servidores locais e testes com wiremock).
+- **Somas de tokens não estouram o SQLite.** O uso é somado em `u128` no lado Rust e satura em `u64::MAX`; valores acima de `i64::MAX` são limitados na inserção.
 - **Cache conservador.** Por padrão só requisições com `temperature: 0` entram no cache, por tenant, com chave sobre a requisição *já redigida*. A camada semântica usa similaridade de Jaccard sobre shingles de palavras, não embeddings, e exige números idênticos nas duas mensagens.
 - **A redação é livre de contexto por construção.** Cada formato de PII depende só dos próprios caracteres, o que torna demonstrável o streaming seguro. O preço é uma palavra de atraso na saída enquanto um possível match é retido, e falsos positivos por segurança (um número de pedido de 16 dígitos pode parecer telefone).
 - **Contagem de tokens é estimativa quando o upstream não informa:** cerca de 4 caracteres por token. Não há tokenizador específico de modelo.
 
 ## Estratégia de testes
 
-`cargo test` executa 141 testes (unitários, de propriedade, de integração sobre socket real e com o binário em processo separado):
+`cargo test` executa 159 testes (unitários, de propriedade, de integração sobre socket real e com o binário em processo separado):
 
 - **Streaming:** backpressure com consumidor lento (a produção upstream fica limitada enquanto o cliente trava), cancelamento por desconexão (stream upstream descartado, orçamento liquidado, `client_cancelled` auditado), corte por ociosidade, shutdown gracioso (stream em andamento termina, listener recusa novas conexões), expiração do período de graça. `tests/streaming.rs`
 - **Failover com wiremock:** retry e depois failover, piso de `Retry-After`, sem retry em 400, breaker aberto / half-open / recuperação, 503 com todos os breakers abertos, hedge vencendo / não enviado / hedge falhando, failover de streaming antes do primeiro evento, morte no meio do stream, propagação de `traceparent`, timeout upstream. `tests/failover.rs`
 - **Corridas de orçamento:** 5.000 reservas concorrentes admitem exatamente o que cabe; tempestade de liquidações/estornos fecha a conta; 50 requisições HTTP concorrentes contra um orçamento para 10 admitem exatamente 10; uso sobrevive a reinício. `tests/budget_races.rs`
 - **Testes de propriedade:** redação em streaming igual à redação em lote para qualquer fatiamento, inclusive byte a byte. `tests/redaction_props.rs`
-- **Reload:** novos tenants e modelos, arquivo inválido rejeitado, uso preservado, mudança de preços, poller. `tests/reload.rs`
+- **Reload:** novos tenants e modelos, arquivo inválido rejeitado, uso preservado, mudança de preços, poller, e um teste de martelada que envia requisições enquanto 40 reloads trocam a config, verificando que todo snapshot é consistente e nenhum uso se perde. `tests/reload.rs`
+- **Segurança:** corpos de erro do upstream e texto de chunks malformados nunca chegam à auditoria, às métricas nem aos clientes (`tests/failover.rs`); upstreams privados são recusados e redirecionamentos não seguidos (`tests/ssrf.rs`); pepper estranho ou digest SHA-256 simples não autentica (`tests/chat_api.rs`); somas de tokens perto dos limites inteiros (`src/audit.rs`).
 - **CLI/processo:** utilitários de chave, validação de config, `serve` real + `SIGTERM` com saída limpa. `tests/cli.rs`
 
 Cobertura medida uma vez com cobertura baseada em fonte do LLVM em um laptop Apple Silicon (8 GB): 96,6% das linhas, 95,3% das regiões em `src/`; todos os módulos acima de 85% por região.
