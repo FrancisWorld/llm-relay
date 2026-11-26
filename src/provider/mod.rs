@@ -79,6 +79,7 @@ pub fn build_providers(
                 base_url,
                 api_key_env,
                 timeout_secs,
+                allow_private_upstreams,
             } => {
                 let api_key = match api_key_env {
                     Some(var) => Some(std::env::var(var).map_err(|_| {
@@ -94,6 +95,7 @@ pub fn build_providers(
                     base_url,
                     api_key,
                     std::time::Duration::from_secs(*timeout_secs),
+                    *allow_private_upstreams,
                 )?)
             }
         };

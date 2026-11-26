@@ -307,6 +307,10 @@ pub enum ProviderKind {
         api_key_env: Option<String>,
         #[serde(default = "default_provider_timeout")]
         timeout_secs: u64,
+        /// Permit loopback, private and link-local upstream addresses (local servers,
+        /// the demo, test doubles). Off by default as an SSRF boundary; see `ssrf`.
+        #[serde(default)]
+        allow_private_upstreams: bool,
     },
 }
 
@@ -419,10 +423,14 @@ impl Config {
             }
         }
         for p in &self.providers {
-            if let ProviderKind::OpenaiCompatible { base_url, .. } = &p.kind
-                && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+            if let ProviderKind::OpenaiCompatible {
+                base_url,
+                allow_private_upstreams,
+                ..
+            } = &p.kind
+                && let Err(reason) = crate::ssrf::check_url(base_url, *allow_private_upstreams)
             {
-                return bad(format!("provider `{}`: base_url must be http(s)", p.name));
+                return bad(format!("provider `{}`: {reason}", p.name));
             }
         }
 
@@ -542,6 +550,7 @@ routes = [{{ provider = "m", model = "mock-echo" }}]
 name = "up"
 kind = "openai_compatible"
 base_url = "http://localhost:9999/v1"
+allow_private_upstreams = true
 api_key_env = "UPSTREAM_API_KEY"
 
 [[models]]

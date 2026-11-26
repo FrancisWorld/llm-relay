@@ -45,6 +45,7 @@ fn provider(name: &str, server: &MockServer) -> Arc<dyn Provider> {
             &server.uri(),
             Some("replace-me".into()),
             Duration::from_secs(5),
+            true,
         )
         .unwrap(),
     )
@@ -593,8 +594,14 @@ async fn provider_timeouts_are_retried_as_transient_errors() {
     m.insert(
         "primary".into(),
         Arc::new(
-            OpenAiProvider::new("primary".into(), &a.uri(), None, Duration::from_millis(150))
-                .unwrap(),
+            OpenAiProvider::new(
+                "primary".into(),
+                &a.uri(),
+                None,
+                Duration::from_millis(150),
+                true,
+            )
+            .unwrap(),
         ),
     );
     m.insert("secondary".into(), provider("secondary", &b));

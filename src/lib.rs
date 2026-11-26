@@ -18,6 +18,7 @@ pub mod redact;
 pub mod reload;
 pub mod retry;
 pub mod router;
+pub mod ssrf;
 pub mod telemetry;
 pub mod tokens;
 pub mod types;

@@ -35,8 +35,16 @@ impl OpenAiProvider {
         base_url: &str,
         api_key: Option<String>,
         timeout: Duration,
+        allow_private_upstreams: bool,
     ) -> Result<Self, anyhow::Error> {
+        crate::ssrf::check_url(base_url, allow_private_upstreams)
+            .map_err(|reason| anyhow::anyhow!("provider `{name}`: {reason}"))?;
         let client = reqwest::Client::builder()
+            // A redirect could bounce the request (and the API key) to an internal host.
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(crate::ssrf::SafeResolver {
+                allow_private: allow_private_upstreams,
+            })
             .connect_timeout(Duration::from_secs(10))
             // Applies between reads, so long-running streams are fine while stalled ones fail.
             .read_timeout(timeout)
