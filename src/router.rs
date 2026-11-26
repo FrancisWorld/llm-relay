@@ -84,9 +84,7 @@ impl<'a> Executor<'a> {
                 let mut rest = provider.stream(&req).await?;
                 match tokio::time::timeout(idle, rest.next()).await {
                     Err(_) => Err(ProviderError::Timeout),
-                    Ok(None) => Err(ProviderError::Protocol(
-                        "stream closed before any event".into(),
-                    )),
+                    Ok(None) => Err(ProviderError::Protocol("stream closed before any event")),
                     Ok(Some(Err(e))) => Err(e),
                     Ok(Some(Ok(first))) => Ok(OpenedStream { first, rest }),
                 }
@@ -129,7 +127,7 @@ impl<'a> Executor<'a> {
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| ProviderError::Protocol("model has no routes".into())))
+        Err(last_error.unwrap_or_else(|| ProviderError::Protocol("model has no routes")))
     }
 
     async fn single<T>(
@@ -210,9 +208,7 @@ impl<'a> Executor<'a> {
             .providers
             .get(&route.provider)
             .cloned()
-            .ok_or_else(|| {
-                ProviderError::Protocol(format!("provider `{}` is not configured", route.provider))
-            })?;
+            .ok_or_else(|| ProviderError::Protocol("provider is not configured"))?;
         let breaker = self.app.breaker(&route.provider);
         let upstream_req = req.with_model(&route.model);
         let policy = self.snapshot.retry;

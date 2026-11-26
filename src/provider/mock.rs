@@ -57,17 +57,14 @@ impl MockProvider {
             "mock-error" => Err(ProviderError::Status {
                 status: 503,
                 retry_after: None,
-                message: "mock provider: injected failure".into(),
             }),
             "mock-ratelimited" => Err(ProviderError::Status {
                 status: 429,
                 retry_after: Some(Duration::from_millis(50)),
-                message: "mock provider: injected rate limit".into(),
             }),
             "mock-bad-request" => Err(ProviderError::Status {
                 status: 400,
                 retry_after: None,
-                message: "mock provider: injected bad request".into(),
             }),
             _ => Ok(()),
         }

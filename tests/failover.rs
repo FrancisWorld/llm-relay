@@ -611,3 +611,82 @@ async fn provider_timeouts_are_retried_as_transient_errors() {
     assert_eq!(ask(&s).await.headers()["x-relay-provider"], "secondary");
     s.stop().await;
 }
+
+const SECRET: &str = "TOPSECRET-PROMPT-ECHO-91f3";
+
+/// Everything persisted or exposed after a request: audit rows, metrics, admin API.
+async fn everything_observable(s: &TestServer) -> String {
+    let audit = serde_json::to_string(&s.audit().await).unwrap();
+    let metrics = s
+        .client
+        .get(s.url("/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    format!("{audit}\n{metrics}")
+}
+
+#[tokio::test]
+async fn upstream_error_bodies_that_echo_prompts_never_reach_clients_or_the_audit_log() {
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    for srv in [&a, &b] {
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_string(format!("{{\"error\":\"could not process: {SECRET}\"}}")),
+            )
+            .mount(srv)
+            .await;
+    }
+    let s = TestServer::start_with(
+        |p| two_provider_config(p, "", ""),
+        overrides(&a, &b),
+        PriceTable::default(),
+    )
+    .await;
+    let r = ask(&s).await;
+    assert_eq!(r.status(), 502);
+    assert!(!r.text().await.unwrap().contains(SECRET));
+    let seen = everything_observable(&s).await;
+    assert!(
+        !seen.contains(SECRET),
+        "upstream body leaked into audit/metrics"
+    );
+    assert!(seen.contains("returned status 500"), "{seen}");
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn malformed_stream_chunks_that_quote_prompts_are_not_persisted() {
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    // serde's own error message would quote the offending string value
+    let body = format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok \"}}}}]}}\n\ndata: {{\"choices\":\"{SECRET}\"}}\n\n"
+    );
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(body),
+        )
+        .mount(&a)
+        .await;
+    let s = TestServer::start_with(
+        |p| two_provider_config(p, "", ""),
+        overrides(&a, &b),
+        PriceTable::default(),
+    )
+    .await;
+    let req =
+        json!({"model":"resilient","stream":true,"messages":[{"role":"user","content":"hi"}]});
+    let text = s.post(ACME_KEY, &req).await.text().await.unwrap();
+    assert!(!text.contains(SECRET), "{text}");
+    let rows = s.audit().await;
+    assert_eq!(rows[0].record.outcome, "stream_error");
+    assert_eq!(rows[0].record.error.as_deref(), Some("upstream protocol"));
+    assert!(!everything_observable(&s).await.contains(SECRET));
+    s.stop().await;
+}

@@ -14,15 +14,16 @@ pub enum ProviderError {
     #[error("upstream timed out")]
     Timeout,
     #[error("could not reach upstream: {0}")]
-    Connect(String),
-    #[error("upstream returned status {status}: {message}")]
+    Connect(&'static str),
+    /// Only the status code is kept. Upstream bodies can echo prompts, so they are
+    /// never captured, logged or persisted.
+    #[error("upstream returned status {status}")]
     Status {
         status: u16,
         retry_after: Option<Duration>,
-        message: String,
     },
     #[error("upstream protocol error: {0}")]
-    Protocol(String),
+    Protocol(&'static str),
     #[error("circuit breaker for provider `{0}` is open")]
     CircuitOpen(String),
 }
@@ -55,6 +56,15 @@ impl ProviderError {
         match self {
             Self::Status { retry_after, .. } => *retry_after,
             _ => None,
+        }
+    }
+
+    /// What may be persisted or logged about this failure: the label, plus the status
+    /// code for HTTP errors. Never upstream-provided text.
+    pub fn audit_detail(&self) -> String {
+        match self {
+            Self::Status { status, .. } => format!("upstream status {status}"),
+            other => format!("upstream {}", other.label()),
         }
     }
 
@@ -252,7 +262,6 @@ mod tests {
         ProviderError::Status {
             status: code,
             retry_after: None,
-            message: "x".into(),
         }
     }
 
@@ -268,8 +277,8 @@ mod tests {
         assert_eq!(status(429).label(), "rate_limited");
         assert_eq!(status(502).label(), "server_error");
         assert_eq!(status(401).label(), "client_error");
-        assert_eq!(ProviderError::Protocol("x".into()).label(), "protocol");
-        assert_eq!(ProviderError::Connect("x".into()).label(), "connect");
+        assert_eq!(ProviderError::Protocol("x").label(), "protocol");
+        assert_eq!(ProviderError::Connect("x").label(), "connect");
         assert_eq!(ProviderError::Timeout.label(), "timeout");
     }
 
@@ -278,7 +287,6 @@ mod tests {
         let e = ProviderError::Status {
             status: 429,
             retry_after: Some(Duration::from_secs(3)),
-            message: String::new(),
         };
         assert_eq!(e.retry_after(), Some(Duration::from_secs(3)));
         assert_eq!(ProviderError::Timeout.retry_after(), None);

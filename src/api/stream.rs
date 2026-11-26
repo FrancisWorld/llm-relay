@@ -141,7 +141,7 @@ pub async fn run_pump(args: PumpArgs) {
                 Err(_) => break 'run End::Failed(ProviderError::Timeout),
                 Ok(None) => {
                     break 'run End::Failed(ProviderError::Protocol(
-                        "stream ended before completion".into(),
+                        "stream ended before completion",
                     ));
                 }
                 Ok(Some(Err(e))) => break 'run End::Failed(e),
@@ -281,7 +281,7 @@ pub async fn run_pump(args: PumpArgs) {
             );
         }
         End::Failed(error) => {
-            tracing::warn!(%error, provider = %provider, "upstream failed mid-stream");
+            tracing::warn!(error = %error.audit_detail(), provider = %provider, "upstream failed mid-stream");
             let body = ApiError::upstream(&error).body();
             let _ = send(&tx, Event::default().data(body.to_string())).await;
             let cost = settle(estimated);
@@ -295,7 +295,7 @@ pub async fn run_pump(args: PumpArgs) {
                     cache: None,
                     usage: estimated,
                     cost_micro_usd: cost,
-                    error: Some(error.to_string()),
+                    error: Some(error.audit_detail()),
                 },
             );
         }

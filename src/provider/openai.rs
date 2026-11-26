@@ -21,9 +21,6 @@ use crate::error::ProviderError;
 use crate::telemetry;
 use crate::types::{ChatRequest, FinishReason, Usage};
 
-/// Longest slice of an upstream error body kept for diagnostics.
-const MAX_ERROR_BODY: usize = 300;
-
 pub struct OpenAiProvider {
     name: String,
     client: reqwest::Client,
@@ -107,23 +104,24 @@ impl OpenAiProvider {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let mut message = response.text().await.unwrap_or_default();
-        message.truncate(message.floor_char_boundary(MAX_ERROR_BODY));
         Err(ProviderError::Status {
             status,
             retry_after,
-            message,
         })
     }
 }
 
+/// Maps a transport failure to a fixed label. Error text from the HTTP stack can quote
+/// parts of the exchange, so it is deliberately not propagated.
 fn map_transport(e: reqwest::Error) -> ProviderError {
     if e.is_timeout() {
         ProviderError::Timeout
     } else if e.is_connect() {
-        ProviderError::Connect(e.without_url().to_string())
+        ProviderError::Connect("connection failed")
+    } else if e.is_decode() {
+        ProviderError::Protocol("undecodable response body")
     } else {
-        ProviderError::Protocol(e.without_url().to_string())
+        ProviderError::Protocol("transport error")
     }
 }
 
@@ -170,7 +168,7 @@ impl Provider for OpenAiProvider {
             .choices
             .into_iter()
             .next()
-            .ok_or_else(|| ProviderError::Protocol("response has no choices".into()))?;
+            .ok_or_else(|| ProviderError::Protocol("response has no choices"))?;
         Ok(Completion {
             text: choice.message.and_then(|m| m.content).unwrap_or_default(),
             finish_reason: FinishReason(choice.finish_reason.unwrap_or_else(|| "stop".into())),
@@ -218,9 +216,8 @@ impl StreamState {
             return;
         }
         match serde_json::from_str::<WireCompletion>(payload) {
-            Err(e) => self.fail(ProviderError::Protocol(format!(
-                "invalid stream chunk: {e}"
-            ))),
+            // serde's message can quote the offending value, so it is dropped.
+            Err(_) => self.fail(ProviderError::Protocol("invalid stream chunk")),
             Ok(chunk) => {
                 if let Some(u) = chunk.usage {
                     self.usage = Some(u.into());
@@ -271,9 +268,7 @@ fn event_stream(
                 }
                 Some(Err(e)) => st.fail(map_transport(e)),
                 None if st.finish.is_some() => st.finish_event(),
-                None => st.fail(ProviderError::Protocol(
-                    "stream ended before completion".into(),
-                )),
+                None => st.fail(ProviderError::Protocol("stream ended before completion")),
             }
         }
     })
