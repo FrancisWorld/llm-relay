@@ -100,7 +100,7 @@ pub async fn usage(
     require_admin(&snap, &headers)?;
     let mut out: HashMap<&str, Value> = HashMap::new();
     for t in &snap.config.tenants {
-        let budget = app
+        let budget = snap
             .limits
             .get(&t.id)
             .and_then(|l| l.budget.clone())

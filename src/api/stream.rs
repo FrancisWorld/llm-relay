@@ -239,7 +239,7 @@ pub async fn run_pump(args: PumpArgs) {
             let _ = send(&tx, Event::default().data("[DONE]")).await;
             let cost = settle(usage);
             if let Some(req) = &cache_request {
-                app.cache.store(
+                snapshot.cache.store(
                     &ctx.tenant,
                     req,
                     CachedCompletion {

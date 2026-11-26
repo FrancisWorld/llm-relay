@@ -226,8 +226,8 @@ async fn all_routes_failing_yields_a_gateway_error_and_refunds_the_budget() {
         |p| {
             let mut t = two_provider_config(p, "", "");
             t = t.replace(
-                "api_key_sha256 = ",
-                "budget = { tokens = 5000, window_secs = 3600 }\napi_key_sha256 = ",
+                "api_key_hmac = ",
+                "budget = { tokens = 5000, window_secs = 3600 }\napi_key_hmac = ",
             );
             t
         },

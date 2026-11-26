@@ -72,8 +72,8 @@ async fn streaming_matches_non_streaming_and_ends_with_done() {
 async fn rejects_bad_auth_models_and_bodies() {
     let s = TestServer::start(|a| {
         let tail = format!(
-            "[[tenants]]\nid = \"beta\"\napi_key_sha256 = \"{}\"\nallowed_models = [\"other\"]\n\n[[models]]\nname = \"other\"\nroutes = [{{ provider = \"mock\", model = \"mock-echo\" }}]\n",
-            sha256_hex(BETA_KEY.as_bytes())
+            "[[tenants]]\nid = \"beta\"\napi_key_hmac = \"{}\"\nallowed_models = [\"other\"]\n\n[[models]]\nname = \"other\"\nroutes = [{{ provider = \"mock\", model = \"mock-echo\" }}]\n",
+            key_hmac(BETA_KEY)
         );
         config_text(a, "", &tail)
     })
@@ -310,8 +310,8 @@ async fn cache_hits_exact_semantic_and_replays_streams_without_billing() {
 async fn cache_is_partitioned_by_tenant() {
     let s = TestServer::start(|a| {
         let tail = format!(
-            "[[tenants]]\nid = \"beta\"\napi_key_sha256 = \"{}\"\n",
-            sha256_hex(BETA_KEY.as_bytes())
+            "[[tenants]]\nid = \"beta\"\napi_key_hmac = \"{}\"\n",
+            key_hmac(BETA_KEY)
         );
         config_text(a, "", &tail)
     })
@@ -513,10 +513,9 @@ async fn operational_endpoints_and_admin_auth() {
     s.stop().await;
 
     // admin disabled when no key is configured
-    let s = TestServer::start(|a| {
-        config_text(a, "", "").replace("admin_key_sha256", "# admin_key_sha256")
-    })
-    .await;
+    let s =
+        TestServer::start(|a| config_text(a, "", "").replace("admin_key_hmac", "# admin_key_hmac"))
+            .await;
     let r = s.admin_get("/admin/usage").await;
     assert_eq!(r.status(), 403);
     s.stop().await;
@@ -544,5 +543,70 @@ async fn accepts_a_valid_incoming_request_id_and_traceparent() {
         rows[0].record.trace_id.as_deref(),
         Some("4bf92f3577b34da6a3ce929d0e0e4736")
     );
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn a_digest_made_with_a_different_pepper_does_not_authenticate() {
+    use llm_relay::config::Config;
+    use llm_relay::gateway::{App, AppOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    // The config digests were produced with TEST_PEPPER; the server runs with another.
+    let text = config_text(&dir.path().join("audit.db"), "", "");
+    let config = Config::from_toml(&text, std::path::Path::new("t.toml")).unwrap();
+    let app = App::new(
+        config,
+        PriceTable::default(),
+        AppOptions {
+            pepper: b"some-other-server-side-pepper".to_vec(),
+            ..AppOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let s = TestServer::serve(app, dir, std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        s.chat("hello").await.status(),
+        401,
+        "plain SHA-256 or foreign pepper must not work"
+    );
+    s.stop().await;
+}
+
+#[tokio::test]
+async fn the_server_refuses_to_start_without_a_pepper_when_keys_are_configured() {
+    use llm_relay::config::Config;
+    use llm_relay::gateway::{App, AppOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let text = config_text(&dir.path().join("audit.db"), "", "");
+    let config = Config::from_toml(&text, std::path::Path::new("t.toml")).unwrap();
+    let err = App::new(config.clone(), PriceTable::default(), AppOptions::default())
+        .await
+        .err()
+        .expect("must fail")
+        .to_string();
+    assert!(err.contains("RELAY_KEY_PEPPER"), "{err}");
+    let short = AppOptions {
+        pepper: b"short".to_vec(),
+        ..AppOptions::default()
+    };
+    assert!(
+        App::new(config, PriceTable::default(), short)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_unsalted_sha256_of_a_key_is_not_a_credential_digest() {
+    // Guards the regression the peppered scheme fixed: a config holding plain SHA-256
+    // digests must not authenticate anyone.
+    let s = TestServer::start(|a| {
+        config_text(a, "", "").replace(&key_hmac(ACME_KEY), &sha256_hex(ACME_KEY.as_bytes()))
+    })
+    .await;
+    assert_eq!(s.chat("hello").await.status(), 401);
     s.stop().await;
 }

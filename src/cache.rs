@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -50,38 +50,40 @@ struct Entry {
     numbers: BTreeSet<String>,
 }
 
-struct Inner {
-    cfg: CacheConfig,
+#[derive(Default)]
+struct Store {
     tick: u64,
     entries: HashMap<Key, Entry>,
 }
 
+/// The cache. Entries live in a store shared between configuration snapshots so a
+/// reload keeps them; the settings are immutable per instance ([`Cache::with_config`]).
 pub struct Cache {
-    inner: Mutex<Inner>,
+    cfg: CacheConfig,
+    store: Arc<Mutex<Store>>,
 }
 
 impl Cache {
     pub fn new(cfg: CacheConfig) -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                cfg,
-                tick: 0,
-                entries: HashMap::new(),
-            }),
+            cfg,
+            store: Arc::default(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    /// A cache with new settings over the same entries; `self` is untouched. Turning the
+    /// cache off drops its contents by starting from an empty store.
+    pub fn with_config(&self, cfg: CacheConfig) -> Self {
+        let store = if cfg.enabled {
+            Arc::clone(&self.store)
+        } else {
+            Arc::default()
+        };
+        Self { cfg, store }
     }
 
-    pub fn reconfigure(&self, cfg: CacheConfig) {
-        let mut g = self.lock();
-        if !cfg.enabled {
-            g.entries.clear();
-        }
-        g.cfg = cfg;
-        evict_to_capacity(&mut g);
+    fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn len(&self) -> usize {
@@ -94,9 +96,8 @@ impl Cache {
 
     /// Whether this request may be served from / stored in the cache.
     pub fn is_cacheable(&self, req: &ChatRequest) -> bool {
-        let g = self.lock();
-        g.cfg.enabled
-            && match g.cfg.mode {
+        self.cfg.enabled
+            && match self.cfg.mode {
                 CacheMode::Always => true,
                 CacheMode::DeterministicOnly => req.temperature == Some(0.0),
             }
@@ -104,7 +105,7 @@ impl Cache {
 
     pub fn lookup(&self, tenant: &str, req: &ChatRequest) -> Option<(CachedCompletion, HitKind)> {
         let mut g = self.lock();
-        if !g.cfg.enabled {
+        if !self.cfg.enabled {
             return None;
         }
         let now = Instant::now();
@@ -117,7 +118,7 @@ impl Cache {
             e.last_used = tick;
             return Some((e.value.clone(), HitKind::Exact));
         }
-        if !g.cfg.semantic.enabled {
+        if !self.cfg.semantic.enabled {
             return None;
         }
         let (context, last) = split_context(tenant, req)?;
@@ -126,7 +127,7 @@ impl Cache {
         if shingles.is_empty() {
             return None;
         }
-        let threshold = g.cfg.semantic.threshold;
+        let threshold = self.cfg.semantic.threshold;
         let best = g
             .entries
             .iter()
@@ -141,7 +142,7 @@ impl Cache {
 
     pub fn store(&self, tenant: &str, req: &ChatRequest, value: CachedCompletion) {
         let mut g = self.lock();
-        if !g.cfg.enabled {
+        if !self.cfg.enabled {
             return;
         }
         g.tick += 1;
@@ -150,7 +151,7 @@ impl Cache {
             Some((context, last)) => (context, shingles(last), numbers(last)),
             None => ([0; 32], BTreeSet::new(), BTreeSet::new()),
         };
-        let expires = Instant::now() + Duration::from_secs(g.cfg.ttl_secs);
+        let expires = Instant::now() + Duration::from_secs(self.cfg.ttl_secs);
         g.entries.insert(
             exact_key(tenant, req),
             Entry {
@@ -162,12 +163,12 @@ impl Cache {
                 numbers,
             },
         );
-        evict_to_capacity(&mut g);
+        evict_to_capacity(&mut g, self.cfg.max_entries);
     }
 }
 
-fn evict_to_capacity(g: &mut Inner) {
-    while g.entries.len() > g.cfg.max_entries {
+fn evict_to_capacity(g: &mut Store, max_entries: usize) {
+    while g.entries.len() > max_entries {
         let Some(oldest) = g
             .entries
             .iter()
@@ -421,16 +422,17 @@ mod tests {
         assert!(!c.is_cacheable(&r));
         let mut always = cfg(false);
         always.mode = CacheMode::Always;
-        c.reconfigure(always);
+        let c = c.with_config(always);
         assert!(c.is_cacheable(&r));
         let mut off = cfg(false);
         off.enabled = false;
         c.store("t", &r, value("x"));
-        c.reconfigure(off);
-        assert!(!c.is_cacheable(&r));
-        assert!(c.is_empty());
-        c.store("t", &r, value("x"));
-        assert!(c.lookup("t", &r).is_none());
+        let off_cache = c.with_config(off);
+        assert!(!off_cache.is_cacheable(&r));
+        assert!(off_cache.is_empty(), "disabling starts from an empty store");
+        assert_eq!(c.len(), 1, "the running instance is not mutated");
+        off_cache.store("t", &r, value("x"));
+        assert!(off_cache.lookup("t", &r).is_none());
     }
 
     #[test]
@@ -441,7 +443,13 @@ mod tests {
         }
         let mut small = cfg(false);
         small.max_entries = 1;
-        c.reconfigure(small);
-        assert_eq!(c.len(), 1);
+        let small = c.with_config(small);
+        assert_eq!(
+            small.len(),
+            3,
+            "nothing is evicted until the new instance writes"
+        );
+        small.store("t", &req("s", "d"), value("d"));
+        assert_eq!(small.len(), 1);
     }
 }

@@ -176,7 +176,7 @@ impl Provider for OpenAiProvider {
             .choices
             .into_iter()
             .next()
-            .ok_or_else(|| ProviderError::Protocol("response has no choices"))?;
+            .ok_or(ProviderError::Protocol("response has no choices"))?;
         Ok(Completion {
             text: choice.message.and_then(|m| m.content).unwrap_or_default(),
             finish_reason: FinishReason(choice.finish_reason.unwrap_or_else(|| "stop".into())),

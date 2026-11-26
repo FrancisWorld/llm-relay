@@ -65,7 +65,7 @@ pub struct ServerConfig {
     pub stream_buffer: usize,
     pub shutdown_grace_secs: u64,
     /// SHA-256 (hex) of the admin key. Admin endpoints are disabled when absent.
-    pub admin_key_sha256: Option<String>,
+    pub admin_key_hmac: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -79,7 +79,7 @@ impl Default for ServerConfig {
             default_max_tokens: 1024,
             stream_buffer: 16,
             shutdown_grace_secs: 10,
-            admin_key_sha256: None,
+            admin_key_hmac: None,
         }
     }
 }
@@ -347,7 +347,7 @@ pub struct RouteConfig {
 pub struct TenantConfig {
     pub id: String,
     /// SHA-256 (lowercase hex) of the tenant's API key; see `llm-relay hash-key`.
-    pub api_key_sha256: String,
+    pub api_key_hmac: String,
     /// Empty means every configured model is allowed.
     #[serde(default)]
     pub allowed_models: Vec<String>,
@@ -440,13 +440,13 @@ impl Config {
             if t.id.trim().is_empty() || !ids.insert(t.id.as_str()) {
                 return bad(format!("tenant id `{}` is empty or duplicated", t.id));
             }
-            if !is_sha256_hex(&t.api_key_sha256) {
+            if !is_sha256_hex(&t.api_key_hmac) {
                 return bad(format!(
-                    "tenant `{}`: api_key_sha256 must be 64 hex characters",
+                    "tenant `{}`: api_key_hmac must be 64 hex characters",
                     t.id
                 ));
             }
-            if !keys.insert(t.api_key_sha256.to_ascii_lowercase()) {
+            if !keys.insert(t.api_key_hmac.to_ascii_lowercase()) {
                 return bad(format!("tenant `{}` reuses another tenant's API key", t.id));
             }
             if let Some(m) = t
@@ -473,10 +473,10 @@ impl Config {
                 ));
             }
         }
-        if let Some(admin) = &self.server.admin_key_sha256
+        if let Some(admin) = &self.server.admin_key_hmac
             && !is_sha256_hex(admin)
         {
-            return bad("server.admin_key_sha256 must be 64 hex characters".into());
+            return bad("server.admin_key_hmac must be 64 hex characters".into());
         }
         if self.server.stream_buffer == 0 || self.server.default_max_tokens == 0 {
             return bad("server.stream_buffer and default_max_tokens must be positive".into());
@@ -560,7 +560,7 @@ routes = [{{ provider = "up", model = "x" }}]
 
 [[tenants]]
 id = "acme"
-api_key_sha256 = "{KEY}"
+api_key_hmac = "{KEY}"
 allowed_models = ["fast"]
 budget = {{ tokens = 1000, window_secs = 60 }}
 rate_limit = {{ requests_per_minute = 30, burst = 5 }}
@@ -587,28 +587,28 @@ rate_limit = {{ requests_per_minute = 30, burst = 5 }}
                 "[[models]]\nname=\"o\"\nhedge_after_ms=0\nroutes=[{provider=\"m\",model=\"x\"}]",
                 "hedge",
             ),
-            ("[[tenants]]\nid=\"a\"\napi_key_sha256=\"short\"", "64 hex"),
+            ("[[tenants]]\nid=\"a\"\napi_key_hmac=\"short\"", "64 hex"),
             (
                 &format!(
-                    "[[tenants]]\nid=\"a\"\napi_key_sha256=\"{KEY}\"\nallowed_models=[\"nope\"]"
+                    "[[tenants]]\nid=\"a\"\napi_key_hmac=\"{KEY}\"\nallowed_models=[\"nope\"]"
                 ),
                 "unknown model",
             ),
             (
                 &format!(
-                    "[[tenants]]\nid=\"a\"\napi_key_sha256=\"{KEY}\"\n[[tenants]]\nid=\"b\"\napi_key_sha256=\"{KEY}\""
+                    "[[tenants]]\nid=\"a\"\napi_key_hmac=\"{KEY}\"\n[[tenants]]\nid=\"b\"\napi_key_hmac=\"{KEY}\""
                 ),
                 "reuses",
             ),
             (
                 &format!(
-                    "[[tenants]]\nid=\"a\"\napi_key_sha256=\"{KEY}\"\nbudget={{tokens=0,window_secs=1}}"
+                    "[[tenants]]\nid=\"a\"\napi_key_hmac=\"{KEY}\"\nbudget={{tokens=0,window_secs=1}}"
                 ),
                 "budget",
             ),
             (
                 &format!(
-                    "[[tenants]]\nid=\"a\"\napi_key_sha256=\"{KEY}\"\nrate_limit={{requests_per_minute=0,burst=1}}"
+                    "[[tenants]]\nid=\"a\"\napi_key_hmac=\"{KEY}\"\nrate_limit={{requests_per_minute=0,burst=1}}"
                 ),
                 "rate_limit",
             ),
@@ -618,7 +618,7 @@ rate_limit = {{ requests_per_minute = 30, burst = 5 }}
                 "max_delay_ms",
             ),
             ("[cache.semantic]\nthreshold=1.5", "threshold"),
-            ("[server]\nadmin_key_sha256=\"abc\"", "admin_key"),
+            ("[server]\nadmin_key_hmac=\"abc\"", "admin_key"),
         ];
         for (extra, needle) in cases {
             // table headers must come after top-level keys, so append at the end

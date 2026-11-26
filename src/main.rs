@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
+use llm_relay::gateway::MIN_PEPPER_BYTES;
 use llm_relay::gateway::{App, AppOptions, Bundle};
-use llm_relay::hashing::sha256_hex;
+use llm_relay::hashing::{hmac_sha256_hex, sha256_hex};
 use llm_relay::telemetry::{Telemetry, TelemetryOptions};
 use llm_relay::{api, reload};
 use tokio::net::TcpListener;
@@ -45,7 +46,7 @@ enum Command {
         #[arg(short, long, default_value = "relay.toml")]
         config: PathBuf,
     },
-    /// Print the SHA-256 of an API key for `api_key_sha256`. Reads stdin when no key is given.
+    /// Print the keyed digest of an API key for `api_key_hmac` (needs RELAY_KEY_PEPPER). Reads stdin when no key is given.
     HashKey { key: Option<String> },
     /// Generate a random API key and print it together with its SHA-256.
     NewKey,
@@ -66,7 +67,7 @@ fn main() -> anyhow::Result<()> {
             if key.is_empty() {
                 bail!("empty key");
             }
-            println!("{}", sha256_hex(key.as_bytes()));
+            println!("{}", hmac_sha256_hex(&pepper_from_env()?, key.as_bytes()));
             Ok(())
         }
         Command::NewKey => {
@@ -78,7 +79,10 @@ fn main() -> anyhow::Result<()> {
                 "relay-{}",
                 sha256_hex(&bytes).chars().take(40).collect::<String>()
             );
-            println!("key:    {key}\nsha256: {}", sha256_hex(key.as_bytes()));
+            println!(
+                "key:  {key}\nhmac: {}",
+                hmac_sha256_hex(&pepper_from_env()?, key.as_bytes())
+            );
             Ok(())
         }
         Command::CheckConfig { config } => {
@@ -133,6 +137,9 @@ async fn serve(
     let server = bundle.config.server.clone();
     let reload_cfg = bundle.config.reload.clone();
     let options = AppOptions {
+        pepper: std::env::var("RELAY_KEY_PEPPER")
+            .map(String::into_bytes)
+            .unwrap_or_default(),
         config_path: Some(path),
         digest: Some(bundle.digest.clone()),
         ..AppOptions::default()
@@ -145,11 +152,11 @@ async fn serve(
     tracing::info!(
         listen = %server.listen,
         models = snapshot.models.len(),
-        tenants = snapshot.tenants_by_key.len(),
+        tenants = snapshot.tenant_keys.len(),
         prices = snapshot.prices.len(),
         "llm-relay started"
     );
-    if snapshot.tenants_by_key.is_empty() {
+    if snapshot.tenant_keys.is_empty() {
         tracing::warn!("no tenants configured: every request will be rejected with 401");
     }
 
@@ -181,6 +188,16 @@ async fn serve(
     telemetry.shutdown();
     tracing::info!("llm-relay stopped");
     result.map_err(Into::into)
+}
+
+/// The server-side secret mixed into API key digests.
+fn pepper_from_env() -> anyhow::Result<Vec<u8>> {
+    let pepper = std::env::var("RELAY_KEY_PEPPER")
+        .context("RELAY_KEY_PEPPER is not set; it must match the value the server runs with")?;
+    if pepper.len() < MIN_PEPPER_BYTES {
+        bail!("RELAY_KEY_PEPPER must be at least {MIN_PEPPER_BYTES} bytes");
+    }
+    Ok(pepper.into_bytes())
 }
 
 async fn shutdown_signal() {

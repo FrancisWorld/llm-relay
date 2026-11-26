@@ -127,7 +127,7 @@ impl<'a> Executor<'a> {
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| ProviderError::Protocol("model has no routes")))
+        Err(last_error.unwrap_or(ProviderError::Protocol("model has no routes")))
     }
 
     async fn single<T>(
@@ -208,8 +208,13 @@ impl<'a> Executor<'a> {
             .providers
             .get(&route.provider)
             .cloned()
-            .ok_or_else(|| ProviderError::Protocol("provider is not configured"))?;
-        let breaker = self.app.breaker(&route.provider);
+            .ok_or(ProviderError::Protocol("provider is not configured"))?;
+        let breaker = self
+            .snapshot
+            .breakers
+            .get(&route.provider)
+            .cloned()
+            .ok_or(ProviderError::Protocol("provider has no breaker"))?;
         let upstream_req = req.with_model(&route.model);
         let policy = self.snapshot.retry;
         let mut attempt = 1;

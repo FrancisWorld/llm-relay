@@ -7,7 +7,7 @@ use std::time::Duration;
 use llm_relay::api;
 use llm_relay::config::Config;
 use llm_relay::gateway::{App, AppOptions};
-use llm_relay::hashing::sha256_hex;
+use llm_relay::hashing::hmac_sha256_hex;
 use llm_relay::pricing::PriceTable;
 use llm_relay::provider::ProviderMap;
 use llm_relay::telemetry::{Telemetry, TelemetryOptions};
@@ -19,6 +19,20 @@ use tokio::task::JoinHandle;
 pub const ACME_KEY: &str = "acme-test-key";
 pub const BETA_KEY: &str = "beta-test-key";
 pub const ADMIN_KEY: &str = "admin-test-key";
+pub const TEST_PEPPER: &[u8] = b"test-pepper-at-least-16-bytes";
+
+/// The config-file digest of `key` under the test pepper.
+pub fn key_hmac(key: &str) -> String {
+    hmac_sha256_hex(TEST_PEPPER, key.as_bytes())
+}
+
+/// App options with the test pepper installed.
+pub fn app_options() -> AppOptions {
+    AppOptions {
+        pepper: TEST_PEPPER.to_vec(),
+        ..AppOptions::default()
+    }
+}
 
 static TELEMETRY: Once = Once::new();
 
@@ -40,7 +54,7 @@ pub fn config_text(audit: &Path, tenant_extra: &str, tail: &str) -> String {
     format!(
         r#"
 [server]
-admin_key_sha256 = "{admin}"
+admin_key_hmac = "{admin}"
 stream_buffer = 4
 request_timeout_secs = 10
 
@@ -64,13 +78,13 @@ routes = [{{ provider = "mock", model = "mock-echo" }}]
 
 [[tenants]]
 id = "acme"
-api_key_sha256 = "{acme}"
+api_key_hmac = "{acme}"
 {tenant_extra}
 
 {tail}
 "#,
-        admin = sha256_hex(ADMIN_KEY.as_bytes()),
-        acme = sha256_hex(ACME_KEY.as_bytes()),
+        admin = key_hmac(ADMIN_KEY),
+        acme = key_hmac(ACME_KEY),
         audit = audit.display(),
     )
 }
@@ -104,7 +118,7 @@ impl TestServer {
             prices,
             AppOptions {
                 overrides,
-                ..AppOptions::default()
+                ..app_options()
             },
         )
         .await

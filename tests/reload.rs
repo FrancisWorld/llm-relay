@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use common::*;
 use llm_relay::gateway::{App, AppOptions, Bundle, ReloadResult};
-use llm_relay::hashing::sha256_hex;
 use llm_relay::reload;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -45,7 +44,7 @@ impl Harness {
             AppOptions {
                 config_path: Some(config_path.clone()),
                 digest: Some(bundle.digest),
-                ..AppOptions::default()
+                ..app_options()
             },
         )
         .await
@@ -83,8 +82,8 @@ const GAMMA_KEY: &str = "gamma-test-key";
 
 fn gamma_tenant() -> String {
     format!(
-        "\n[[tenants]]\nid = \"gamma\"\napi_key_sha256 = \"{}\"\n",
-        sha256_hex(GAMMA_KEY.as_bytes())
+        "\n[[tenants]]\nid = \"gamma\"\napi_key_hmac = \"{}\"\n",
+        key_hmac(GAMMA_KEY)
     )
 }
 
@@ -155,6 +154,7 @@ async fn reload_keeps_token_usage_and_applies_the_new_limit() {
     while s.post(ACME_KEY, &body).await.status() == 200 {}
     let used_before = h
         .app
+        .snapshot()
         .limits
         .get("acme")
         .unwrap()
@@ -174,6 +174,7 @@ async fn reload_keeps_token_usage_and_applies_the_new_limit() {
         .unwrap();
     let snap = h
         .app
+        .snapshot()
         .limits
         .get("acme")
         .unwrap()
@@ -254,4 +255,141 @@ async fn reload_without_a_config_path_is_an_error() {
     let s = TestServer::start(|a| config_text(a, "", "")).await;
     assert!(s.app.reload().await.is_err());
     s.stop().await;
+}
+
+fn gamma_with_budget() -> String {
+    format!(
+        "\n[[tenants]]\nid = \"gamma\"\napi_key_hmac = \"{}\"\nbudget = {{ tokens = 1000000, window_secs = 3600 }}\nrate_limit = {{ requests_per_minute = 600000, burst = 100000 }}\n",
+        key_hmac(GAMMA_KEY)
+    )
+}
+
+/// Every tenant in a snapshot must have limits matching *that snapshot's* config.
+fn assert_snapshot_is_self_consistent(app: &App) {
+    let snap = app.snapshot();
+    for t in &snap.config.tenants {
+        let limits = snap
+            .limits
+            .get(&t.id)
+            .unwrap_or_else(|| panic!("snapshot published without limits for `{}`", t.id));
+        assert_eq!(
+            limits.budget.is_some(),
+            t.budget.is_some(),
+            "budget presence for {}",
+            t.id
+        );
+        assert_eq!(
+            limits.rate.is_some(),
+            t.rate_limit.is_some(),
+            "rate limit presence for {}",
+            t.id
+        );
+        if let (Some(b), Some(cfg)) = (&limits.budget, t.budget) {
+            assert_eq!(
+                b.snapshot().limit,
+                cfg.tokens,
+                "stale budget limit for {}",
+                t.id
+            );
+        }
+    }
+    assert_eq!(snap.tenant_keys.len(), snap.config.tenants.len());
+    for name in snap.providers.keys() {
+        assert!(
+            snap.breakers.contains_key(name),
+            "breaker missing for provider {name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_hammering_the_gateway_during_reloads_always_see_a_consistent_snapshot() {
+    let h = Harness::new("budget = { tokens = 5000000, window_secs = 3600 }", "").await;
+    let s = Arc::new(h.serve().await);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let body = json!({"model":"relay-mock","max_tokens":8,"messages":[{"role":"user","content":"hammer"}]});
+
+    let mut workers = Vec::new();
+    for w in 0..6 {
+        let (s, done, body) = (Arc::clone(&s), Arc::clone(&done), body.clone());
+        workers.push(tokio::spawn(async move {
+            let mut ok = 0u32;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                // acme exists in every config: it must never see 401 or an unlimited gap
+                let r = s.post(ACME_KEY, &body).await;
+                assert_eq!(r.status(), 200, "acme request failed mid-reload");
+                ok += 1;
+                if w % 2 == 0 {
+                    // gamma flaps in and out of the config: only 200 or 401 are legal
+                    let status = s.post(GAMMA_KEY, &body).await.status().as_u16();
+                    assert!(status == 200 || status == 401, "unexpected {status}");
+                }
+            }
+            ok
+        }));
+    }
+    let checker = {
+        let (app, done) = (Arc::clone(&h.app), Arc::clone(&done));
+        tokio::spawn(async move {
+            let mut checks = 0u64;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                assert_snapshot_is_self_consistent(&app);
+                checks += 1;
+                tokio::task::yield_now().await;
+            }
+            checks
+        })
+    };
+
+    for i in 0..40u64 {
+        let acme_tokens = 5_000_000 + i; // a different limit every time forces a new snapshot
+        let tenants = if i % 2 == 0 {
+            gamma_with_budget()
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            &h.config_path,
+            with_pricing(&text(
+                h.dir.path(),
+                &format!("budget = {{ tokens = {acme_tokens}, window_secs = 3600 }}"),
+                &tenants,
+            )),
+        )
+        .unwrap();
+        assert_eq!(h.app.reload().await.unwrap(), ReloadResult::Applied);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let served: u32 = futures::future::join_all(workers)
+        .await
+        .into_iter()
+        .map(|w| w.unwrap())
+        .sum();
+    let checks = checker.await.unwrap();
+    assert!(
+        served > 50 && checks > 50,
+        "the test must actually overlap with reloads ({served}, {checks})"
+    );
+
+    // No usage was lost across 40 swaps: the live counter equals what the audit log billed.
+    h.app.audit.flush().await;
+    let billed = h.app.audit.tenant_tokens_since("acme", 0).await.unwrap();
+    let used = h
+        .app
+        .snapshot()
+        .limits
+        .get("acme")
+        .unwrap()
+        .budget
+        .as_ref()
+        .unwrap()
+        .snapshot()
+        .used;
+    assert_eq!(used, billed);
+    Arc::try_unwrap(s)
+        .ok()
+        .expect("workers finished")
+        .stop()
+        .await;
 }

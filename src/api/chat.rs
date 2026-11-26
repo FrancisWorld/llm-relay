@@ -128,7 +128,7 @@ async fn pipeline(
     body: &[u8],
 ) -> Result<Response, ApiError> {
     let server = &snap.config.server;
-    let limits = app.limits.get(&tenant.id);
+    let limits = snap.limits.get(&tenant.id);
 
     if let Some(rate) = limits.as_ref().and_then(|l| l.rate.as_ref()) {
         rate.try_acquire().map_err(ApiError::rate_limited)?;
@@ -197,9 +197,9 @@ async fn pipeline(
     }
     ctx.request_sha256 = fingerprint(&req);
 
-    let cacheable = app.cache.is_cacheable(&req);
+    let cacheable = snap.cache.is_cacheable(&req);
     if cacheable {
-        if let Some((hit, kind)) = app.cache.lookup(&tenant.id, &req) {
+        if let Some((hit, kind)) = snap.cache.lookup(&tenant.id, &req) {
             return Ok(serve_cached(app, ctx, &req, hit, kind));
         }
         app.metrics.cache.with_label_values(&["miss"]).inc();
@@ -395,7 +395,7 @@ fn finish_complete(
         app.metrics.unpriced.with_label_values(&[&ctx.model]).inc();
     }
     if let Some(req) = &cache_request {
-        app.cache.store(
+        snap.cache.store(
             &ctx.tenant,
             req,
             CachedCompletion {

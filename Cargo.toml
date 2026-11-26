@@ -25,6 +25,7 @@ bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fastrand = "2.5.0"
 futures = "0.3.34"
+hmac = "0.13.0"
 http = "1.5.0"
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }

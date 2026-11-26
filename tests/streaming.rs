@@ -56,9 +56,7 @@ impl Provider for Scripted {
     }
 
     async fn complete(&self, _: &ChatRequest) -> Result<Completion, ProviderError> {
-        Err(ProviderError::Protocol(
-            "scripted provider only streams".into(),
-        ))
+        Err(ProviderError::Protocol("scripted provider only streams"))
     }
 
     async fn stream(&self, _: &ChatRequest) -> Result<EventStream, ProviderError> {
@@ -170,8 +168,8 @@ async fn client_disconnect_cancels_upstream_settles_budget_and_is_audited() {
     let s = TestServer::start_with(
         |p| {
             config(p, "").replace(
-                "api_key_sha256 = ",
-                "budget = { tokens = 200000, window_secs = 3600 }\napi_key_sha256 = ",
+                "api_key_hmac = ",
+                "budget = { tokens = 200000, window_secs = 3600 }\napi_key_hmac = ",
             )
         },
         m,

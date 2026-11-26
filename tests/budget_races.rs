@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use common::*;
 use llm_relay::clock::UnixClock;
 use llm_relay::config::{BudgetConfig, Config};
-use llm_relay::gateway::{App, AppOptions};
+use llm_relay::gateway::App;
 use llm_relay::limits::Budget;
 use llm_relay::pricing::PriceTable;
 use serde_json::{Value, json};
@@ -170,7 +170,7 @@ async fn usage_survives_a_restart_because_budgets_are_seeded_from_the_audit_log(
     );
     let start = || async {
         let config = Config::from_toml(&text, Path::new("t.toml")).unwrap();
-        App::new(config, PriceTable::default(), AppOptions::default())
+        App::new(config, PriceTable::default(), app_options())
             .await
             .unwrap()
     };
@@ -188,6 +188,7 @@ async fn usage_survives_a_restart_because_budgets_are_seeded_from_the_audit_log(
         }
         server.app.audit.flush().await;
         let used = first
+            .snapshot()
             .limits
             .get("acme")
             .unwrap()
@@ -203,6 +204,7 @@ async fn usage_survives_a_restart_because_budgets_are_seeded_from_the_audit_log(
 
     let second = start().await;
     let after = second
+        .snapshot()
         .limits
         .get("acme")
         .unwrap()

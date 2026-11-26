@@ -7,8 +7,19 @@ use std::time::Duration;
 
 const BIN: &str = env!("CARGO_BIN_EXE_llm-relay");
 
+const PEPPER: &str = "relay-demo-pepper-not-secret";
+
 fn run(args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(BIN).args(args).output().unwrap();
+    run_with(args, Some(PEPPER))
+}
+
+fn run_with(args: &[&str], pepper: Option<&str>) -> (bool, String, String) {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).env_remove("RELAY_KEY_PEPPER");
+    if let Some(p) = pepper {
+        cmd.env("RELAY_KEY_PEPPER", p);
+    }
+    let out = cmd.output().unwrap();
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -17,19 +28,35 @@ fn run(args: &[&str]) -> (bool, String, String) {
 }
 
 #[test]
-fn hash_key_matches_a_known_sha256_from_arg_and_stdin() {
-    let expected = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    assert_eq!(run(&["hash-key", "test"]).1.trim(), expected);
+fn hash_key_is_a_peppered_hmac_from_arg_and_stdin() {
+    let a = run(&["hash-key", "test"]).1.trim().to_owned();
+    assert_eq!(a.len(), 64);
+    assert_ne!(
+        a, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "must not be the plain SHA-256"
+    );
     let mut child = Command::new(BIN)
         .arg("hash-key")
+        .env("RELAY_KEY_PEPPER", PEPPER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"test\n").unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), a);
+    let other = run_with(&["hash-key", "test"], Some("a-completely-different-pepper"));
+    assert_ne!(other.1.trim(), a, "the pepper changes the digest");
     assert!(!run(&["hash-key", ""]).0);
+}
+
+#[test]
+fn key_helpers_refuse_to_run_without_a_usable_pepper() {
+    for pepper in [None, Some("short")] {
+        let (ok, _, err) = run_with(&["hash-key", "k"], pepper);
+        assert!(!ok && err.contains("RELAY_KEY_PEPPER"), "{err}");
+        assert!(!run_with(&["new-key"], pepper).0);
+    }
 }
 
 #[test]
@@ -48,12 +75,28 @@ fn new_key_prints_a_key_and_its_digest() {
         .lines()
         .nth(1)
         .unwrap()
-        .strip_prefix("sha256:")
+        .strip_prefix("hmac:")
         .unwrap()
         .trim()
         .to_owned();
     assert!(key.starts_with("relay-") && key.len() > 30);
     assert_eq!(run(&["hash-key", &key]).1.trim(), digest);
+}
+
+#[test]
+fn shipped_demo_digests_match_the_documented_demo_pepper() {
+    let example = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/config/relay.example.toml"
+    ))
+    .unwrap();
+    for key in ["relay-demo-key", "relay-demo-admin"] {
+        let digest = run(&["hash-key", key]).1.trim().to_owned();
+        assert!(
+            example.contains(&digest),
+            "{key} digest missing from the example config"
+        );
+    }
 }
 
 #[test]
@@ -102,6 +145,7 @@ async fn serve_answers_requests_and_exits_cleanly_on_sigterm() {
     .unwrap();
 
     let mut child = Command::new(BIN)
+        .env("RELAY_KEY_PEPPER", PEPPER)
         .args([
             "serve",
             "--config",
@@ -176,4 +220,12 @@ fn healthcheck_fails_when_nothing_is_listening() {
     ]);
     assert!(!ok);
     assert!(!err.is_empty());
+}
+
+#[test]
+fn serve_refuses_to_start_without_a_pepper() {
+    let example = concat!(env!("CARGO_MANIFEST_DIR"), "/config/relay.example.toml");
+    let (ok, _, err) = run_with(&["serve", "--config", example], None);
+    assert!(!ok);
+    assert!(err.contains("RELAY_KEY_PEPPER"), "{err}");
 }

@@ -14,9 +14,17 @@
 //!
 //! A classic token bucket: `burst` capacity refilled at `requests_per_minute / 60`
 //! per second.
+//!
+//! # Reload
+//!
+//! Limits are part of an immutable configuration snapshot. [`Limits::build`] derives the
+//! next snapshot's limits from the previous one: budgets and buckets keep sharing the
+//! same live state (so usage and fill level survive a reload) while carrying their own,
+//! immutable configuration. Nothing the running snapshot uses is mutated, which is what
+//! lets the whole snapshot be swapped in one atomic step.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -48,23 +56,25 @@ pub struct BudgetSnapshot {
     pub window_ends_at: u64,
 }
 
+/// Live usage of a budget, shared by every snapshot that refers to the same tenant.
 #[derive(Debug)]
-struct BudgetState {
-    cfg: BudgetConfig,
+struct Usage {
     window: u64,
     used: u64,
 }
 
 /// Token allowance for one tenant.
 pub struct Budget {
-    state: Mutex<BudgetState>,
+    cfg: BudgetConfig,
+    usage: Arc<Mutex<Usage>>,
     clock: UnixClock,
 }
 
 impl std::fmt::Debug for Budget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Budget")
-            .field("state", &self.state)
+            .field("cfg", &self.cfg)
+            .field("usage", &self.usage)
             .finish_non_exhaustive()
     }
 }
@@ -73,86 +83,85 @@ impl Budget {
     pub fn new(cfg: BudgetConfig, clock: UnixClock) -> Arc<Self> {
         let window = clock() / cfg.window_secs;
         Arc::new(Self {
-            state: Mutex::new(BudgetState {
-                cfg,
-                window,
-                used: 0,
-            }),
+            cfg,
+            usage: Arc::new(Mutex::new(Usage { window, used: 0 })),
             clock,
         })
     }
 
-    /// Rolls the window forward if needed. Returns the guard with a current window.
-    fn current(&self) -> MutexGuard<'_, BudgetState> {
-        let mut s = lock(&self.state);
-        let window = (self.clock)() / s.cfg.window_secs;
-        if window != s.window {
-            s.window = window;
-            s.used = 0;
+    /// A budget with new limits over the same live usage. Changing the window length
+    /// starts a fresh window instead (the old usage was counted in different units).
+    pub fn with_config(&self, cfg: BudgetConfig) -> Arc<Self> {
+        if cfg.window_secs != self.cfg.window_secs {
+            return Self::new(cfg, Arc::clone(&self.clock));
         }
-        s
+        Arc::new(Self {
+            cfg,
+            usage: Arc::clone(&self.usage),
+            clock: Arc::clone(&self.clock),
+        })
     }
 
-    /// Applies new limits in place; usage already recorded in the window is kept.
-    pub fn reconfigure(&self, cfg: BudgetConfig) {
-        let mut s = lock(&self.state);
-        if s.cfg.window_secs != cfg.window_secs {
-            s.window = (self.clock)() / cfg.window_secs;
-            s.used = 0;
+    /// Rolls the window forward if needed and returns the usage guard.
+    fn current(&self) -> MutexGuard<'_, Usage> {
+        let mut u = lock(&self.usage);
+        let window = (self.clock)() / self.cfg.window_secs;
+        if window != u.window {
+            u.window = window;
+            u.used = 0;
         }
-        s.cfg = cfg;
+        u
     }
 
     /// Adds usage recovered from the audit log at start-up.
     pub fn seed(&self, used: u64) {
-        let mut s = self.current();
-        s.used = s.used.saturating_add(used);
+        let mut u = self.current();
+        u.used = u.used.saturating_add(used);
     }
 
     /// Start of the current window (Unix seconds).
     pub fn window_start(&self) -> u64 {
-        let s = self.current();
-        s.window * s.cfg.window_secs
+        self.current().window * self.cfg.window_secs
     }
 
     pub fn snapshot(&self) -> BudgetSnapshot {
-        let s = self.current();
+        let u = self.current();
         BudgetSnapshot {
-            limit: s.cfg.tokens,
-            used: s.used,
-            window_secs: s.cfg.window_secs,
-            window_ends_at: (s.window + 1) * s.cfg.window_secs,
+            limit: self.cfg.tokens,
+            used: u.used,
+            window_secs: self.cfg.window_secs,
+            window_ends_at: (u.window + 1) * self.cfg.window_secs,
         }
     }
 
     /// Atomically checks the allowance and reserves `tokens` from it.
     pub fn try_reserve(self: &Arc<Self>, tokens: u64) -> Result<Reservation, BudgetExceeded> {
-        let mut s = self.current();
-        let remaining = s.cfg.tokens.saturating_sub(s.used);
+        let mut u = self.current();
+        let remaining = self.cfg.tokens.saturating_sub(u.used);
         if tokens > remaining {
-            let ends = (s.window + 1) * s.cfg.window_secs;
+            let ends = (u.window + 1) * self.cfg.window_secs;
             return Err(BudgetExceeded {
                 requested: tokens,
                 remaining,
-                limit: s.cfg.tokens,
+                limit: self.cfg.tokens,
                 retry_after: Duration::from_secs(ends.saturating_sub((self.clock)())),
-                exceeds_window: tokens > s.cfg.tokens,
+                exceeds_window: tokens > self.cfg.tokens,
             });
         }
-        s.used += tokens;
+        u.used += tokens;
         Ok(Reservation {
             budget: Arc::clone(self),
-            window: s.window,
+            window: u.window,
             reserved: tokens,
             settled: false,
         })
     }
 
     fn adjust(&self, window: u64, reserved: u64, actual: u64) {
-        let mut s = lock(&self.state);
+        let mut u = lock(&self.usage);
         // A window rollover already discarded the reservation along with the old usage.
-        if s.window == window {
-            s.used = s.used.saturating_sub(reserved).saturating_add(actual);
+        if u.window == window {
+            u.used = u.used.saturating_sub(reserved).saturating_add(actual);
         }
     }
 }
@@ -189,7 +198,6 @@ impl Drop for Reservation {
 
 #[derive(Debug)]
 struct Bucket {
-    cfg: RateLimitConfig,
     tokens: f64,
     last: Instant,
 }
@@ -197,33 +205,36 @@ struct Bucket {
 /// Token-bucket request limiter.
 #[derive(Debug)]
 pub struct RateLimiter {
-    bucket: Mutex<Bucket>,
+    cfg: RateLimitConfig,
+    bucket: Arc<Mutex<Bucket>>,
 }
 
 impl RateLimiter {
     pub fn new(cfg: RateLimitConfig) -> Self {
         Self {
-            bucket: Mutex::new(Bucket {
-                cfg,
+            cfg,
+            bucket: Arc::new(Mutex::new(Bucket {
                 tokens: f64::from(cfg.burst),
                 last: Instant::now(),
-            }),
+            })),
         }
     }
 
-    pub fn reconfigure(&self, cfg: RateLimitConfig) {
-        let mut b = lock(&self.bucket);
-        b.tokens = b.tokens.min(f64::from(cfg.burst));
-        b.cfg = cfg;
+    /// A limiter with new limits over the same bucket, so the fill level is kept.
+    pub fn with_config(&self, cfg: RateLimitConfig) -> Self {
+        Self {
+            cfg,
+            bucket: Arc::clone(&self.bucket),
+        }
     }
 
     /// Takes one request slot, or says how long until one is available.
     pub fn try_acquire(&self) -> Result<(), Duration> {
         let mut b = lock(&self.bucket);
         let now = Instant::now();
-        let per_sec = f64::from(b.cfg.requests_per_minute) / 60.0;
+        let per_sec = f64::from(self.cfg.requests_per_minute) / 60.0;
         let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
-        b.tokens = (b.tokens + elapsed * per_sec).min(f64::from(b.cfg.burst));
+        b.tokens = (b.tokens + elapsed * per_sec).min(f64::from(self.cfg.burst));
         b.last = now;
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
@@ -241,60 +252,61 @@ pub struct TenantLimits {
     pub rate: Option<Arc<RateLimiter>>,
 }
 
-/// All tenants' limits, reconcilable against a freshly loaded config.
-pub struct LimitRegistry {
-    clock: UnixClock,
-    tenants: RwLock<HashMap<String, Arc<TenantLimits>>>,
+/// All tenants' limits for one configuration snapshot.
+#[derive(Debug, Default)]
+pub struct Limits {
+    tenants: HashMap<String, Arc<TenantLimits>>,
 }
 
-impl LimitRegistry {
-    pub fn new(clock: UnixClock) -> Self {
-        Self {
-            clock,
-            tenants: RwLock::new(HashMap::new()),
-        }
-    }
-
-    /// Creates, updates in place or removes limits so they match `tenants`. Existing
-    /// usage and bucket levels survive a reload; only the limits change. Returns the
-    /// ids whose budget was newly created (callers seed those from the audit log).
-    pub fn sync(&self, tenants: &[TenantConfig]) -> Vec<String> {
-        let mut map = self.tenants.write().unwrap_or_else(|e| e.into_inner());
-        map.retain(|id, _| tenants.iter().any(|t| &t.id == id));
+impl Limits {
+    /// Derives limits for `tenants`, reusing live state from `prev` where the tenant
+    /// (and its budget / rate limit) already existed. Returns the ids whose budget is
+    /// brand new and should be seeded from the audit log.
+    pub fn build(
+        prev: Option<&Limits>,
+        tenants: &[TenantConfig],
+        clock: &UnixClock,
+    ) -> (Self, Vec<String>) {
+        let mut map = HashMap::new();
         let mut fresh = Vec::new();
         for t in tenants {
-            let old_budget = map.get(&t.id).and_then(|o| o.budget.clone());
-            let old_rate = map.get(&t.id).and_then(|o| o.rate.clone());
-            let budget = match (old_budget, t.budget) {
-                (Some(b), Some(cfg)) => {
-                    b.reconfigure(cfg);
-                    Some(b)
-                }
-                (None, Some(cfg)) => {
-                    fresh.push(t.id.clone());
-                    Some(Budget::new(cfg, Arc::clone(&self.clock)))
-                }
-                (_, None) => None,
-            };
-            let rate = match (old_rate, t.rate_limit) {
-                (Some(r), Some(cfg)) => {
-                    r.reconfigure(cfg);
-                    Some(r)
-                }
-                (None, Some(cfg)) => Some(Arc::new(RateLimiter::new(cfg))),
-                (_, None) => None,
-            };
+            let old = prev.and_then(|p| p.tenants.get(&t.id));
+            let budget = t
+                .budget
+                .map(|cfg| match old.and_then(|o| o.budget.as_ref()) {
+                    Some(b) => {
+                        let next = b.with_config(cfg);
+                        if cfg.window_secs != b.cfg.window_secs {
+                            fresh.push(t.id.clone());
+                        }
+                        next
+                    }
+                    None => {
+                        fresh.push(t.id.clone());
+                        Budget::new(cfg, Arc::clone(clock))
+                    }
+                });
+            let rate = t.rate_limit.map(|cfg| {
+                Arc::new(match old.and_then(|o| o.rate.as_ref()) {
+                    Some(r) => r.with_config(cfg),
+                    None => RateLimiter::new(cfg),
+                })
+            });
             map.insert(t.id.clone(), Arc::new(TenantLimits { budget, rate }));
         }
-        fresh
+        (Self { tenants: map }, fresh)
     }
 
     pub fn get(&self, tenant: &str) -> Option<Arc<TenantLimits>> {
-        self.tenants
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(tenant)
-            .cloned()
+        self.tenants.get(tenant).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tenants.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tenants.is_empty()
     }
 }
 
@@ -364,25 +376,32 @@ mod tests {
     }
 
     #[test]
-    fn reconfigure_keeps_usage_and_seed_adds_to_it() {
+    fn with_config_shares_usage_without_touching_the_original() {
         let t = Arc::new(AtomicU64::new(0));
         let b = budget(100, 60, &t);
         b.seed(30);
-        b.reconfigure(BudgetConfig {
+        let bigger = b.with_config(BudgetConfig {
             tokens: 200,
             window_secs: 60,
         });
-        assert_eq!(b.snapshot().used, 30);
-        assert_eq!(b.snapshot().limit, 200);
-        b.reconfigure(BudgetConfig {
+        assert_eq!((bigger.snapshot().used, bigger.snapshot().limit), (30, 200));
+        assert_eq!(
+            b.snapshot().limit,
+            100,
+            "the running snapshot keeps its own limit"
+        );
+        bigger.try_reserve(10).unwrap().settle(10);
+        assert_eq!(b.snapshot().used, 40, "usage is shared");
+        let rewindowed = b.with_config(BudgetConfig {
             tokens: 200,
             window_secs: 120,
         });
         assert_eq!(
-            b.snapshot().used,
+            rewindowed.snapshot().used,
             0,
             "a new window length starts a new window"
         );
+        assert_eq!(b.snapshot().used, 40);
     }
 
     #[tokio::test(start_paused = true)]
@@ -398,13 +417,13 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1_100)).await;
         assert!(r.try_acquire().is_ok());
         assert!(r.try_acquire().is_err());
-        r.reconfigure(RateLimitConfig {
+        let smaller = r.with_config(RateLimitConfig {
             requests_per_minute: 60,
             burst: 1,
         });
         tokio::time::advance(Duration::from_secs(10)).await;
-        assert!(r.try_acquire().is_ok());
-        assert!(r.try_acquire().is_err(), "burst shrank to 1");
+        assert!(smaller.try_acquire().is_ok());
+        assert!(smaller.try_acquire().is_err(), "burst shrank to 1");
     }
 
     fn tenant(
@@ -414,7 +433,7 @@ mod tests {
     ) -> TenantConfig {
         TenantConfig {
             id: id.into(),
-            api_key_sha256: "0".repeat(64),
+            api_key_hmac: "0".repeat(64),
             allowed_models: vec![],
             budget,
             rate_limit: rate,
@@ -422,9 +441,9 @@ mod tests {
     }
 
     #[test]
-    fn registry_reconciles_without_losing_usage() {
+    fn limits_carry_state_forward_without_mutating_the_previous_snapshot() {
         let t = Arc::new(AtomicU64::new(0));
-        let reg = LimitRegistry::new(clock(&t));
+        let c = clock(&t);
         let b = BudgetConfig {
             tokens: 100,
             window_secs: 60,
@@ -433,10 +452,15 @@ mod tests {
             requests_per_minute: 60,
             burst: 3,
         };
-        let fresh = reg.sync(&[tenant("a", Some(b), Some(r)), tenant("b", None, None)]);
+        let (v1, fresh) = Limits::build(
+            None,
+            &[tenant("a", Some(b), Some(r)), tenant("b", None, None)],
+            &c,
+        );
         assert_eq!(fresh, vec!["a"]);
-        let a = reg.get("a").unwrap();
-        a.budget
+        v1.get("a")
+            .unwrap()
+            .budget
             .as_ref()
             .unwrap()
             .try_reserve(40)
@@ -447,14 +471,46 @@ mod tests {
             tokens: 500,
             window_secs: 60,
         };
-        let fresh = reg.sync(&[tenant("a", Some(b2), Some(r)), tenant("c", Some(b), None)]);
+        let (v2, fresh) = Limits::build(
+            Some(&v1),
+            &[tenant("a", Some(b2), Some(r)), tenant("c", Some(b), None)],
+            &c,
+        );
         assert_eq!(fresh, vec!["c"]);
-        let snap = reg.get("a").unwrap().budget.as_ref().unwrap().snapshot();
+        let snap = v2.get("a").unwrap().budget.as_ref().unwrap().snapshot();
         assert_eq!((snap.used, snap.limit), (40, 500));
-        assert!(reg.get("b").is_none(), "removed tenants disappear");
-        assert!(reg.get("c").unwrap().rate.is_none());
-        // dropping a budget from the config removes enforcement
-        reg.sync(&[tenant("a", None, None)]);
-        assert!(reg.get("a").unwrap().budget.is_none());
+        assert_eq!(
+            v1.get("a")
+                .unwrap()
+                .budget
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .limit,
+            100
+        );
+        assert!(
+            v2.get("b").is_none(),
+            "removed tenants disappear from the new snapshot only"
+        );
+        assert!(v1.get("b").is_some());
+        assert!(v2.get("c").unwrap().rate.is_none());
+        let (v3, _) = Limits::build(Some(&v2), &[tenant("a", None, None)], &c);
+        assert!(v3.get("a").unwrap().budget.is_none());
+        assert_eq!((v3.len(), v3.is_empty()), (1, false));
+        // a different window length is a fresh budget and is re-seeded
+        let (_, fresh) = Limits::build(
+            Some(&v1),
+            &[tenant(
+                "a",
+                Some(BudgetConfig {
+                    tokens: 100,
+                    window_secs: 120,
+                }),
+                None,
+            )],
+            &c,
+        );
+        assert_eq!(fresh, vec!["a"]);
     }
 }

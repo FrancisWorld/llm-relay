@@ -24,7 +24,7 @@ use crate::clock::{UnixClock, system_clock};
 use crate::config::{Config, ConfigError, TenantConfig};
 use crate::guard::Assessment;
 use crate::hashing::sha256_hex;
-use crate::limits::LimitRegistry;
+use crate::limits::Limits;
 use crate::metrics::Metrics;
 use crate::pricing::PriceTable;
 use crate::provider::{ProviderMap, build_providers};
@@ -49,26 +49,48 @@ pub struct ModelRoute {
 /// Everything derived from one version of the configuration files.
 pub struct Snapshot {
     pub config: Config,
-    pub tenants_by_key: HashMap<String, Arc<TenantConfig>>,
+    /// `(HMAC of API key, tenant)` pairs, scanned in full on every authentication.
+    pub tenant_keys: Vec<(String, Arc<TenantConfig>)>,
+    pub pepper: Arc<[u8]>,
     pub models: HashMap<String, Arc<ModelRoute>>,
     pub providers: ProviderMap,
     pub prices: PriceTable,
     pub redactor: Redactor,
     pub retry: RetryPolicy,
     pub breaker: BreakerConfig,
+    /// Per-tenant limits; live usage is shared with the previous snapshot.
+    pub limits: Limits,
+    pub cache: Arc<Cache>,
+    /// One breaker per provider; live state is shared with the previous snapshot.
+    pub breakers: HashMap<String, Arc<CircuitBreaker>>,
 }
 
 impl Snapshot {
+    /// Builds a complete snapshot: parsed config plus *all* derived state (providers,
+    /// limits, cache, breakers), reusing live state from `prev`. It does not touch
+    /// `prev` or anything shared with it, so the caller can publish the result with a
+    /// single atomic swap. Also returns the tenants whose budget is new and still needs
+    /// seeding from the audit log.
     pub fn build(
         config: Config,
         prices: PriceTable,
         overrides: &ProviderMap,
-    ) -> anyhow::Result<Self> {
+        pepper: Arc<[u8]>,
+        prev: Option<&Snapshot>,
+        clock: &UnixClock,
+    ) -> anyhow::Result<(Self, Vec<String>)> {
+        if pepper.len() < MIN_PEPPER_BYTES
+            && (!config.tenants.is_empty() || config.server.admin_key_hmac.is_some())
+        {
+            anyhow::bail!(
+                "RELAY_KEY_PEPPER must be set to a secret of at least {MIN_PEPPER_BYTES} bytes"
+            );
+        }
         let providers = build_providers(&config, overrides)?;
-        let tenants_by_key = config
+        let tenant_keys = config
             .tenants
             .iter()
-            .map(|t| (t.api_key_sha256.to_ascii_lowercase(), Arc::new(t.clone())))
+            .map(|t| (t.api_key_hmac.to_ascii_lowercase(), Arc::new(t.clone())))
             .collect();
         let models = config
             .models
@@ -100,19 +122,42 @@ impl Snapshot {
             open_for: Duration::from_secs(r.breaker_open_secs),
             half_open_probes: r.breaker_half_open_probes,
         };
+        let breakers = providers
+            .keys()
+            .map(|name| {
+                let b = match prev.and_then(|p| p.breakers.get(name)) {
+                    Some(old) => old.with_config(breaker),
+                    None => CircuitBreaker::new(breaker),
+                };
+                (name.clone(), b)
+            })
+            .collect();
+        let (limits, fresh) = Limits::build(prev.map(|p| &p.limits), &config.tenants, clock);
+        let cache = Arc::new(match prev {
+            Some(p) => p.cache.with_config(config.cache.clone()),
+            None => Cache::new(config.cache.clone()),
+        });
         let redactor = Redactor::new(&config.redaction.kinds);
-        Ok(Self {
+        let snapshot = Self {
             config,
-            tenants_by_key,
+            tenant_keys,
+            pepper,
             models,
             providers,
             prices,
             redactor,
             retry,
             breaker,
-        })
+            limits,
+            cache,
+            breakers,
+        };
+        Ok((snapshot, fresh))
     }
 }
+
+/// Shortest accepted key pepper.
+pub const MIN_PEPPER_BYTES: usize = 16;
 
 /// Config file text plus the price file it references, read together.
 pub struct Bundle {
@@ -161,6 +206,9 @@ pub struct AppOptions {
     pub digest: Option<String>,
     /// Wall clock for budget windows; defaults to the system clock.
     pub clock: Option<UnixClock>,
+    /// Server-side secret mixed into API key digests (`RELAY_KEY_PEPPER`). Required
+    /// when any tenant or the admin key is configured.
+    pub pepper: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,12 +221,13 @@ pub struct App {
     snapshot: ArcSwap<Snapshot>,
     pub metrics: Arc<Metrics>,
     pub audit: AuditLog,
-    pub limits: LimitRegistry,
-    pub cache: Cache,
-    breakers: Mutex<HashMap<String, Arc<CircuitBreaker>>>,
     overrides: ProviderMap,
+    pepper: Arc<[u8]>,
+    clock: UnixClock,
     config_path: Option<PathBuf>,
     digest: Mutex<Option<String>>,
+    /// Serialises reloads so two triggers (poller, SIGHUP, admin call) cannot interleave.
+    reload_lock: tokio::sync::Mutex<()>,
 }
 
 impl App {
@@ -189,20 +238,28 @@ impl App {
     ) -> anyhow::Result<Arc<Self>> {
         let metrics = Arc::new(Metrics::new());
         let audit = AuditLog::open(&config.audit.path, config.audit.queue, Arc::clone(&metrics))?;
-        let snapshot = Snapshot::build(config, prices, &options.overrides)?;
-        let app = Arc::new(Self {
-            limits: LimitRegistry::new(options.clock.unwrap_or_else(system_clock)),
-            cache: Cache::new(snapshot.config.cache.clone()),
+        let clock = options.clock.unwrap_or_else(system_clock);
+        let pepper: Arc<[u8]> = options.pepper.into();
+        let (snapshot, fresh) = Snapshot::build(
+            config,
+            prices,
+            &options.overrides,
+            Arc::clone(&pepper),
+            None,
+            &clock,
+        )?;
+        seed_budgets(&audit, &snapshot, &fresh).await;
+        Ok(Arc::new(Self {
             snapshot: ArcSwap::from_pointee(snapshot),
             metrics,
             audit,
-            breakers: Mutex::new(HashMap::new()),
             overrides: options.overrides,
+            pepper,
+            clock,
             config_path: options.config_path,
             digest: Mutex::new(options.digest),
-        });
-        app.reconcile().await;
-        Ok(app)
+            reload_lock: tokio::sync::Mutex::new(()),
+        }))
     }
 
     /// The current configuration snapshot.
@@ -210,54 +267,30 @@ impl App {
         self.snapshot.load_full()
     }
 
-    /// Aligns limits and breakers with the current snapshot and seeds new budgets from
-    /// the audit log so a restart does not hand every tenant a fresh allowance.
-    async fn reconcile(&self) {
-        let snap = self.snapshot();
-        let fresh = self.limits.sync(&snap.config.tenants);
-        for id in fresh {
-            let Some(budget) = self.limits.get(&id).and_then(|l| l.budget.clone()) else {
-                continue;
-            };
-            match self
-                .audit
-                .tenant_tokens_since(&id, budget.window_start().saturating_mul(1_000))
-                .await
-            {
-                Ok(used) if used > 0 => {
-                    tracing::info!(tenant = %id, used, "budget seeded from audit log");
-                    budget.seed(used);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(tenant = %id, error = %e, "could not seed budget from audit log")
-                }
-            }
-        }
-        self.cache.reconfigure(snap.config.cache.clone());
-        let mut breakers = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-        breakers.retain(|name, _| snap.providers.contains_key(name));
-        for name in snap.providers.keys() {
-            match breakers.get(name) {
-                Some(b) => b.reconfigure(snap.breaker),
-                None => {
-                    breakers.insert(name.clone(), CircuitBreaker::new(snap.breaker));
-                }
-            }
-        }
-    }
-
     /// Validates and installs a new configuration. On error the old one stays active.
+    ///
+    /// The new snapshot is built *completely* (providers, limits, cache, breakers, and
+    /// budgets seeded from the audit log) before it is published with one atomic swap,
+    /// so a concurrent request sees either the old configuration or the new one, never
+    /// a mixture.
     pub async fn apply(&self, config: Config, prices: PriceTable) -> anyhow::Result<()> {
+        let _serialised = self.reload_lock.lock().await;
         let old = self.snapshot();
         if config.server.max_body_bytes != old.config.server.max_body_bytes
             || config.audit.path != old.config.audit.path
         {
             tracing::warn!("server.max_body_bytes and audit.path need a restart; ignoring changes");
         }
-        let new = Snapshot::build(config, prices, &self.overrides)?;
+        let (new, fresh) = Snapshot::build(
+            config,
+            prices,
+            &self.overrides,
+            Arc::clone(&self.pepper),
+            Some(&old),
+            &self.clock,
+        )?;
+        seed_budgets(&self.audit, &new, &fresh).await;
         self.snapshot.store(Arc::new(new));
-        self.reconcile().await;
         Ok(())
     }
 
@@ -292,16 +325,6 @@ impl App {
             .with_label_values(&[label])
             .inc();
         outcome
-    }
-
-    /// Breaker for a provider (created on demand).
-    pub fn breaker(&self, provider: &str) -> Arc<CircuitBreaker> {
-        let cfg = self.snapshot().breaker;
-        let mut map = self.breakers.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(provider.to_owned())
-                .or_insert_with(|| CircuitBreaker::new(cfg)),
-        )
     }
 
     /// Drains the audit queue. Call once, after traffic has stopped.
@@ -413,6 +436,29 @@ impl Outcome {
             usage: Usage::default(),
             cost_micro_usd: None,
             error: Some(error),
+        }
+    }
+}
+
+/// Seeds newly created budgets from the audit log so a restart does not hand every
+/// tenant a fresh allowance.
+async fn seed_budgets(audit: &AuditLog, snapshot: &Snapshot, fresh: &[String]) {
+    for id in fresh {
+        let Some(budget) = snapshot.limits.get(id).and_then(|l| l.budget.clone()) else {
+            continue;
+        };
+        match audit
+            .tenant_tokens_since(id, budget.window_start().saturating_mul(1_000))
+            .await
+        {
+            Ok(used) if used > 0 => {
+                tracing::info!(tenant = %id, used, "budget seeded from audit log");
+                budget.seed(used);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(tenant = %id, error = %e, "could not seed budget from audit log")
+            }
         }
     }
 }
