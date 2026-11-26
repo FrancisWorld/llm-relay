@@ -1,3 +1,4 @@
 # SHA-256 digests of the public demo keys documented in config/relay.example.toml (digests, not secrets)
 config/relay.example.toml:generic-api-key:13
 config/relay.example.toml:generic-api-key:84
+.github/workflows/ci.yml:curl-auth-header:44

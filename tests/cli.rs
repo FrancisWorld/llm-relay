@@ -161,3 +161,19 @@ async fn serve_answers_requests_and_exits_cleanly_on_sigterm() {
         "{logs}"
     );
 }
+
+#[test]
+fn healthcheck_fails_when_nothing_is_listening() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (ok, _, err) = run(&[
+        "healthcheck",
+        "--url",
+        &format!("http://127.0.0.1:{port}/healthz"),
+    ]);
+    assert!(!ok);
+    assert!(!err.is_empty());
+}

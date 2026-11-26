@@ -250,13 +250,10 @@ impl App {
     /// Validates and installs a new configuration. On error the old one stays active.
     pub async fn apply(&self, config: Config, prices: PriceTable) -> anyhow::Result<()> {
         let old = self.snapshot();
-        if config.server.listen != old.config.server.listen
-            || config.server.max_body_bytes != old.config.server.max_body_bytes
+        if config.server.max_body_bytes != old.config.server.max_body_bytes
             || config.audit.path != old.config.audit.path
         {
-            tracing::warn!(
-                "server.listen, server.max_body_bytes and audit.path need a restart; ignoring changes"
-            );
+            tracing::warn!("server.max_body_bytes and audit.path need a restart; ignoring changes");
         }
         let new = Snapshot::build(config, prices, &self.overrides)?;
         self.snapshot.store(Arc::new(new));

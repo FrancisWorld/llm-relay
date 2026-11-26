@@ -1,0 +1,28 @@
+services:
+  llm-relay:
+    build:
+      context: .
+      args:
+        # Override with RUNTIME_IMAGE=<any bookworm image> to reuse a local base image.
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-debian:bookworm-slim}
+    image: llm-relay:local
+    ports:
+      - "${RELAY_PORT:-8080}:8080"
+    volumes:
+      # The image bundles config/. To use your own, uncomment and point --config at it:
+      # - ./config:/etc/llm-relay:ro
+      - relay-data:/data
+    environment:
+      RELAY_LISTEN: 0.0.0.0:8080
+      # Only needed for an openai_compatible provider; see .env.example
+      # UPSTREAM_API_KEY: ${UPSTREAM_API_KEY}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  relay-data:

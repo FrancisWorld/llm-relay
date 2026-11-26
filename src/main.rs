@@ -31,6 +31,14 @@ enum Command {
         /// Log as JSON lines.
         #[arg(long)]
         json_logs: bool,
+        /// Override `server.listen` (useful in containers).
+        #[arg(long, env = "RELAY_LISTEN")]
+        listen: Option<std::net::SocketAddr>,
+    },
+    /// Probe a running instance's /healthz and exit non-zero if it is unhealthy.
+    Healthcheck {
+        #[arg(long, default_value = "http://127.0.0.1:8080/healthz")]
+        url: String,
     },
     /// Validate a config file (and its price file) without starting anything.
     CheckConfig {
@@ -84,21 +92,44 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Command::Serve { config, json_logs } => {
+        Command::Serve {
+            config,
+            json_logs,
+            listen,
+        } => {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(serve(config, json_logs))
+            runtime.block_on(serve(config, json_logs, listen))
+        }
+        Command::Healthcheck { url } => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()?;
+                client.get(&url).send().await?.error_for_status()?;
+                Ok(())
+            })
         }
     }
 }
 
-async fn serve(path: PathBuf, json_logs: bool) -> anyhow::Result<()> {
+async fn serve(
+    path: PathBuf,
+    json_logs: bool,
+    listen: Option<std::net::SocketAddr>,
+) -> anyhow::Result<()> {
     let telemetry = Telemetry::install(TelemetryOptions {
         json_logs,
         logs: true,
     })?;
-    let bundle = Bundle::load(&path)?;
+    let mut bundle = Bundle::load(&path)?;
+    if let Some(addr) = listen {
+        bundle.config.server.listen = addr;
+    }
     let server = bundle.config.server.clone();
     let reload_cfg = bundle.config.reload.clone();
     let options = AppOptions {
