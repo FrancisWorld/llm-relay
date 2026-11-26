@@ -219,17 +219,26 @@ impl AuditLog {
     }
 
     /// Tokens billed to `tenant` since `since_ms`, for seeding budgets after a restart.
+    ///
+    /// Summed in `u128` on this side rather than with SQL `SUM`: SQLite raises an error
+    /// when an integer sum overflows `i64`, and a few clamped rows (see `db_i64`) are
+    /// enough to get there. The result saturates at `u64::MAX`.
     pub async fn tenant_tokens_since(&self, tenant: &str, since_ms: u64) -> anyhow::Result<u64> {
         let conn = self.reader()?;
         let tenant = tenant.to_owned();
         tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
-            let sum: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0)
-                 FROM audit WHERE tenant = ?1 AND ts_ms >= ?2",
-                params![tenant, db_i64(since_ms)],
-                |r| r.get(0),
+            let mut stmt = conn.prepare(
+                "SELECT prompt_tokens, completion_tokens FROM audit WHERE tenant = ?1 AND ts_ms >= ?2",
             )?;
-            Ok(db_u64(sum))
+            let rows = stmt.query_map(params![tenant, db_i64(since_ms)], |r| {
+                Ok((db_u64(r.get(0)?), db_u64(r.get(1)?)))
+            })?;
+            let mut total: u128 = 0;
+            for row in rows {
+                let (prompt, completion) = row?;
+                total += u128::from(prompt) + u128::from(completion);
+            }
+            Ok(u64::try_from(total).unwrap_or(u64::MAX))
         })
         .await?
     }
@@ -388,6 +397,39 @@ mod tests {
         assert_eq!(log.tenant_tokens_since("beta", 2_000).await.unwrap(), 2);
         assert_eq!(log.tenant_tokens_since("acme", 0).await.unwrap(), 45);
         assert_eq!(log.tenant_tokens_since("nobody", 0).await.unwrap(), 0);
+        log.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn token_sums_near_integer_bounds_saturate_instead_of_erroring() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::open(&dir.path().join("a.db"), 16, Arc::new(Metrics::new())).unwrap();
+        // u64::MAX does not fit SQLite's i64; it is clamped to i64::MAX on insert.
+        log.record(sample("big", (u64::MAX, u64::MAX), 1_000));
+        log.record(sample("big", (u64::MAX, 1), 1_001));
+        log.record(sample("edge", (i64::MAX as u64, 0), 1_000));
+        log.record(sample("edge", (0, 1), 1_001));
+        log.record(sample("small", (1, 2), 1_000));
+        log.flush().await;
+        // A SQL SUM over these rows would fail with an integer overflow.
+        assert_eq!(log.tenant_tokens_since("big", 0).await.unwrap(), u64::MAX);
+        assert_eq!(
+            log.tenant_tokens_since("edge", 0).await.unwrap(),
+            i64::MAX as u64 + 1
+        );
+        assert_eq!(log.tenant_tokens_since("small", 0).await.unwrap(), 3);
+        let rows = log
+            .query(AuditQuery {
+                tenant: Some("big".into()),
+                limit: 5,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[1].record.prompt_tokens,
+            i64::MAX as u64,
+            "clamped at insert"
+        );
         log.shutdown().await;
     }
 
