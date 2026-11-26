@@ -1,5 +1,6 @@
 //! llm-relay: a provider-neutral LLM gateway with an OpenAI-style API.
 
+pub mod audit;
 pub mod breaker;
 pub mod cache;
 pub mod clock;
