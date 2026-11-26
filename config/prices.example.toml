@@ -1,0 +1,6 @@
+# Illustrative prices in USD per one million tokens. These are made-up numbers for the
+# mock provider, not any vendor's price list: supply your own for real providers.
+
+[models."mock-echo"]
+input_per_million = 0.50
+output_per_million = 1.50

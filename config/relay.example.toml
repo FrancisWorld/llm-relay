@@ -1,0 +1,86 @@
+# llm-relay example configuration. Everything here runs with no network and no keys:
+# the built-in mock provider answers deterministically.
+#
+# Demo credentials (public, for local use only):
+#   tenant API key: relay-demo-key       admin key: relay-demo-admin
+# Generate real ones with `llm-relay new-key` and paste only the sha256.
+
+[server]
+listen = "127.0.0.1:8080"
+request_timeout_secs = 60
+stream_buffer = 16            # SSE events buffered per stream before backpressure kicks in
+shutdown_grace_secs = 10
+admin_key_sha256 = "9a60177a072b3c541733d954448563d39a52c36fded5538beac2834ab260bde3"
+
+[audit]
+path = "relay-audit.db"
+
+[pricing]
+file = "prices.example.toml"  # relative to this file; USD per million tokens
+
+[cache]
+enabled = true
+ttl_secs = 300
+mode = "deterministic_only"   # only temperature = 0 requests are cached
+semantic = { enabled = true, threshold = 0.8 }
+
+[redaction]
+enabled = true
+kinds = ["email", "phone", "credit_card", "cpf", "ssn", "ipv4"]
+
+[injection]
+mode = "flag"                 # off | flag | block
+threshold = 6
+
+[resilience]
+max_attempts = 3
+base_delay_ms = 100
+max_delay_ms = 2000
+stream_idle_timeout_ms = 15000
+breaker_failure_threshold = 5
+breaker_open_secs = 30
+
+[reload]
+enabled = true
+poll_interval_ms = 1000
+
+[[providers]]
+name = "mock"
+kind = "mock"
+token_delay_ms = 20           # makes streaming visible with curl
+slow_ms = 2000
+
+# A real OpenAI-compatible upstream (not exercised by this project's tests):
+# [[providers]]
+# name = "upstream"
+# kind = "openai_compatible"
+# base_url = "https://api.example.com/v1"
+# api_key_env = "UPSTREAM_API_KEY"
+# timeout_secs = 30
+
+[[models]]
+name = "demo"
+routes = [{ provider = "mock", model = "mock-echo" }]
+
+# First route always fails with 503, so every request exercises retry + failover.
+[[models]]
+name = "resilient"
+routes = [
+  { provider = "mock", model = "mock-error" },
+  { provider = "mock", model = "mock-echo" },
+]
+
+# The first route is slow; after 200 ms the second is raced and wins.
+[[models]]
+name = "hedged"
+hedge_after_ms = 200
+routes = [
+  { provider = "mock", model = "mock-slow" },
+  { provider = "mock", model = "mock-echo" },
+]
+
+[[tenants]]
+id = "demo"
+api_key_sha256 = "bbff4a4dc5895cc368930102d33b92ad644f6aaa796e912bbdca2e60a2cefe0b"
+budget = { tokens = 50000, window_secs = 86400 }
+rate_limit = { requests_per_minute = 120, burst = 20 }
