@@ -2,7 +2,7 @@
 name = "llm-relay"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.91"
 description = "Provider-neutral LLM gateway: OpenAI-style chat completions with failover, budgets, caching and redaction"
 license = "MIT"
 repository = "https://github.com/FrancisWorld/llm-relay"
@@ -22,12 +22,12 @@ arc-swap = "1.9.5"
 async-trait = "0.1.92"
 axum = "0.8"
 bytes = "1.12.2"
-clap = { version = "4.6.10", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 fastrand = "2.5.0"
 futures = "0.3.34"
 http = "1.5.0"
 opentelemetry = "0.33.1"
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-client", "trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
 opentelemetry_sdk = "0.33.1"
 prometheus = { version = "0.14.0", default-features = false }
 regex = "1.13.2"
